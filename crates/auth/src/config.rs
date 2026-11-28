@@ -254,10 +254,16 @@ impl AuthConfig {
                 .and_then(|v| v.parse().ok())
                 .filter(|&ms| ms > 0)
                 .unwrap_or(DEFAULT_JTI_REVOCATION_TIMEOUT_MS),
-            jwks_min_refresh_interval: env::var("HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(10),
+            jwks_min_refresh_interval: match env::var("HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL") {
+                Ok(value) => value.trim().parse().unwrap_or_else(|_| {
+                    tracing::warn!(
+                        value = %value,
+                        "HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL is not a number of seconds; using 10"
+                    );
+                    10
+                }),
+                Err(_) => 10,
+            },
             jwks_insecure_tls: env::var("HFS_AUTH_INSECURE_TLS")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 .unwrap_or(false),
@@ -344,6 +350,13 @@ impl AuthConfig {
         {
             errors.push(
                 "HFS_AUTH_JTI_REVOCATION requires HFS_AUTH_REDIS_URL when enabled".to_string(),
+            );
+        }
+        if self.jwks_min_refresh_interval == 0 {
+            errors.push(
+                "HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL must be at least 1 second: it bounds the \
+                 JWKS fetches an unknown kid can trigger and the background refresh's retries"
+                    .to_string(),
             );
         }
         if self.tenant_claim.trim().is_empty() {
@@ -629,6 +642,23 @@ mod tests {
         assert!(
             errors.iter().any(|e| e.contains("HFS_AUTH_ISSUER")),
             "expected an issuer error, got {errors:?}"
+        );
+    }
+
+    /// Zero would let an unknown `kid` fetch per request and the background
+    /// refresh retry a failing provider in a tight loop.
+    #[test]
+    fn validate_rejects_a_zero_refresh_interval() {
+        let config = AuthConfig {
+            jwks_min_refresh_interval: 0,
+            ..enabled_config()
+        };
+        let errors = config.validate().unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL")),
+            "expected an interval error, got {errors:?}"
         );
     }
 

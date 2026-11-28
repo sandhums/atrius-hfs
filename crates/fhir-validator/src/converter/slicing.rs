@@ -73,7 +73,7 @@ pub(super) fn build_slicing(
                 order: is_ordered.then_some(position as u64),
                 reslice,
                 slice_is_constraining,
-                schema: schema.map(Arc::new),
+                schema: schema.map(Arc::from),
             },
         );
     }

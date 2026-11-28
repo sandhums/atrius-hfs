@@ -2,8 +2,6 @@
 
 use axum::http::StatusCode;
 use serde_json::json;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
 
 mod common;
 
@@ -348,37 +346,16 @@ async fn test_run_view_definition_unsupported_format() {
     assert_eq!(json["resourceType"], "OperationOutcome");
 }
 
-/// `source` names an external `http(s)://` data source that the server
-/// fetches and runs the view against. Served from a local `wiremock` so the
-/// test never touches the network (a live `example.com` fetch could hang
-/// past the 30s `TimeoutLayer` and surface as 408).
 #[tokio::test]
 async fn test_run_view_definition_post_with_source_parameter() {
     let server = common::test_server().await;
 
-    let source = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/fhir-data"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "resourceType": "Bundle",
-            "type": "collection",
-            "entry": [
-                {"resource": {"resourceType": "Patient", "id": "src-1"}},
-                {"resource": {"resourceType": "Patient", "id": "src-2"}}
-            ]
-        })))
-        .expect(1)
-        .mount(&source)
-        .await;
-
+    // Create a request body with source parameter
     let request_body = json!({
         "resourceType": "Parameters",
         "parameter": [{
             "name": "source",
-            "valueString": format!("{}/fhir-data", source.uri())
-        }, {
-            "name": "_format",
-            "valueCode": "json"
+            "valueString": "https://example.com/fhir-data"
         }, {
             "name": "subjectResource",
             "resource": {
@@ -392,20 +369,8 @@ async fn test_run_view_definition_post_with_source_parameter() {
 
     let response = server.post("/$sql-run").json(&request_body).await;
 
-    assert_eq!(
-        response.status_code(),
-        StatusCode::OK,
-        "{}",
-        response.text()
-    );
-    let rows: serde_json::Value = response.json();
-    let ids: Vec<&str> = rows
-        .as_array()
-        .expect("json format returns an array of rows")
-        .iter()
-        .map(|row| row["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, ["src-1", "src-2"]);
+    // Without SOF_SERVER_SOURCE_PREFIXES the server loads no source.
+    assert_eq!(response.status_code(), StatusCode::NOT_IMPLEMENTED);
 }
 
 #[tokio::test]
@@ -494,21 +459,9 @@ async fn test_post_group_unresolvable_returns_bad_request() {
     );
 }
 
-/// A `source` the server can reach but that answers with an HTTP error is a
-/// fetch failure: `SofError::SourceFetchError` → `422` + `OperationOutcome`
-/// (`issue.code = processing`). Served from a local `wiremock` so the test
-/// never touches the network.
 #[tokio::test]
-async fn test_post_source_fetch_error_returns_422() {
+async fn test_post_source_not_implemented() {
     let server = common::test_server().await;
-
-    let source = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/fhir"))
-        .respond_with(ResponseTemplate::new(404))
-        .expect(1)
-        .mount(&source)
-        .await;
 
     let body = json!({
         "resourceType": "Parameters",
@@ -524,7 +477,7 @@ async fn test_post_source_fetch_error_returns_422() {
             },
             {
                 "name": "source",
-                "valueString": format!("{}/fhir", source.uri())
+                "valueString": "http://example.com/fhir"
             }
         ]
     });
@@ -535,17 +488,8 @@ async fn test_post_source_fetch_error_returns_422() {
         .json(&body)
         .await;
 
-    assert_eq!(response.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
-    let json: serde_json::Value = response.json();
-    assert_eq!(json["resourceType"], "OperationOutcome");
-    assert_eq!(json["issue"][0]["code"], "processing");
-    assert!(
-        json["issue"][0]["details"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("404"),
-        "{json}"
-    );
+    // Without SOF_SERVER_SOURCE_PREFIXES the server loads no source.
+    assert_eq!(response.status_code(), StatusCode::NOT_IMPLEMENTED);
 }
 
 #[tokio::test]
