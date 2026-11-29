@@ -12,7 +12,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
-use helios_auth::Principal;
+use helios_auth::{Principal, SmartPermissions};
 use helios_fhir::FhirVersion;
 use helios_persistence::core::ExportDataProvider;
 use helios_persistence::core::{
@@ -678,7 +678,7 @@ where
     .await
 }
 
-/// `GET /export-jobs` — list jobs the caller owns (or all jobs, with `system/*`).
+/// `GET /export-jobs` — list jobs the caller owns (or all jobs, with `system/*.r`).
 pub async fn export_jobs_list_handler<S>(
     State(state): State<AppState<S>>,
     tenant: TenantExtractor,
@@ -1160,10 +1160,18 @@ pub(crate) fn owns_job(principal: Option<&Principal>, owner_subject: Option<&str
     }
 }
 
-/// Jobs the list endpoint may return: always scoped to the caller's subject
-/// (#2671: `system/*` no longer widens export-job visibility).
+/// Jobs the list endpoint may return: the caller's own, unless they hold a
+/// system-context all-resource scope **with the read bit** (`system/*.r`,
+/// `system/*.rs`, ...) or auth is off. The bit is checked explicitly: Helios
+/// #2671 removed the bit-blind `has_system_wildcard`, so a `system/*.c`-only
+/// token no longer lists other owners' jobs. Typed `system/Patient.rs` and
+/// `user/*` wildcards do not see other owners' jobs.
 fn list_owner_filter(principal: Option<&Principal>) -> Option<String> {
-    principal.map(|p| p.subject.clone())
+    match principal {
+        None => None,
+        Some(p) if p.scopes.has_system_scope(SmartPermissions::READ) => None,
+        Some(p) => Some(p.subject.clone()),
+    }
 }
 
 #[cfg(test)]
@@ -1177,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn list_owner_filter_is_always_caller_subject() {
+    fn list_owner_filter_is_caller_unless_system_wildcard_with_read() {
         assert_eq!(list_owner_filter(None), None);
         let typed = principal("alice", "system/Patient.rs");
         assert_eq!(list_owner_filter(Some(&typed)).as_deref(), Some("alice"));
@@ -1186,8 +1194,16 @@ mod tests {
             list_owner_filter(Some(&wildcard_user)).as_deref(),
             Some("alice")
         );
+        // The read bit decides, not the wildcard alone (#2671).
+        let write_only = principal("alice", "system/*.c");
+        assert_eq!(
+            list_owner_filter(Some(&write_only)).as_deref(),
+            Some("alice")
+        );
         let admin = principal("alice", "system/*.rs");
-        assert_eq!(list_owner_filter(Some(&admin)).as_deref(), Some("alice"));
+        assert_eq!(list_owner_filter(Some(&admin)), None);
+        let admin_read = principal("alice", "system/*.r");
+        assert_eq!(list_owner_filter(Some(&admin_read)), None);
     }
 
     #[tokio::test]
