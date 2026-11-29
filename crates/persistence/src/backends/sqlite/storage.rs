@@ -541,7 +541,14 @@ fn list_index_ids_by_key(
 /// workers is out of scope here (see #2259 for ordering, #2146 for
 /// transactionality).
 fn purge_tenant_bulk_state(tx: &rusqlite::Connection, id: &str) -> StorageResult<()> {
-    const STATEMENTS: [(&str, &str); 9] = [
+    const STATEMENTS: [(&str, &str); 10] = [
+        // The durable subscription outbox keeps the full resource and its
+        // previous version for every write it has not yet pruned, so it holds
+        // PHI that must not outlive an erasure.
+        (
+            "DELETE FROM subscription_outbox WHERE tenant_id = ?1",
+            "purge subscription outbox",
+        ),
         (
             "DELETE FROM bulk_submission_changes WHERE tenant_id = ?1",
             "purge bulk submission changes",
@@ -8704,6 +8711,16 @@ mod tests {
             params![job],
         )
         .unwrap();
+        // Durable subscription outbox: carries the resource body, so an
+        // erasure has to take it too.
+        conn.execute(
+            "INSERT INTO subscription_outbox
+               (event_id, tenant_id, fhir_version, resource_type, resource_id,
+                event_type, resource, envelope, created_at, available_at)
+             VALUES (?2, ?1, 'R4', 'Patient', 'p1', 'create', '{}', '{}', ?3, ?3)",
+            params![tenant, format!("evt-{tenant}"), now],
+        )
+        .unwrap();
     }
 
     fn count_tenant_rows(conn: &rusqlite::Connection, table: &str, tenant: &str) -> i64 {
@@ -8762,7 +8779,6 @@ mod tests {
             "bulk_provider_submissions",
             "sof_terminology_tables",
             "sof_terminology_refs",
-            "subscription_outbox",
             "login_sessions",
         ];
         {
@@ -8793,6 +8809,7 @@ mod tests {
             "bulk_submission_changes",
             "bulk_export_jobs",
             "secondary_sync_failures",
+            "subscription_outbox",
         ] {
             assert_eq!(
                 count_tenant_rows(&conn, t, "other"),

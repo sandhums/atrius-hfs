@@ -2384,6 +2384,10 @@ impl ResourceStorage for PostgresBackend {
         // keeps the full prior body of every updated resource (#2279). Children
         // first, then parents, even though most of them cascade.
         for sql in [
+            // The durable subscription outbox keeps the full resource and its
+            // previous version for every write it has not yet pruned, so it
+            // holds PHI that must not outlive an erasure.
+            "DELETE FROM subscription_outbox WHERE tenant_id = $1",
             "DELETE FROM bulk_submission_changes WHERE tenant_id = $1",
             "DELETE FROM bulk_entry_results WHERE tenant_id = $1",
             "DELETE FROM bulk_manifest_file_progress WHERE tenant_id = $1",
