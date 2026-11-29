@@ -6812,6 +6812,17 @@ mod postgres_integration_migrations {
         .expect("connect migration test backend")
     }
 
+    /// Puts the integer marker below the tip. [`set_schema_version`] never
+    /// lowers it (#2367), so a fixture that models an older database writes the
+    /// row itself. The named ledger, not this integer, decides which steps run;
+    /// the integer is what a failed or interrupted step must leave untouched.
+    async fn lower_schema_version(client: &deadpool_postgres::Client, version: i32) {
+        client
+            .execute("UPDATE schema_version SET version = $1", &[&version])
+            .await
+            .expect("lower the schema version marker");
+    }
+
     async fn create_v41_database(pg: &SharedPg, name: &str) -> PostgresBackend {
         let backend = create_database(pg, name).await;
         let mut client = backend.get_client().await.unwrap();
@@ -6829,7 +6840,8 @@ mod postgres_integration_migrations {
             )
             .await
             .expect("unrecord named v42 step so initialize_schema rebuilds it");
-        assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
+        lower_schema_version(&client, 41).await;
+        assert_eq!(get_schema_version(&client).await.unwrap(), 41);
         backend
     }
 
@@ -6866,9 +6878,7 @@ mod postgres_integration_migrations {
             )
             .await
             .expect("unrecord named v43 step so initialize_schema rebuilds it");
-        set_schema_version(&client, 42)
-            .await
-            .expect("mark fixture as v42");
+        lower_schema_version(&client, 42).await;
         backend
     }
 
@@ -6891,9 +6901,7 @@ mod postgres_integration_migrations {
             )
             .await
             .expect("unrecord the live tenant step");
-        set_schema_version(&client, 48)
-            .await
-            .expect("mark fixture as v48");
+        lower_schema_version(&client, 48).await;
         assert_eq!(live_tenant_count_index_state(&client).await.unwrap(), None);
         backend
     }
@@ -8127,7 +8135,7 @@ mod postgres_integration_migrations {
         migrate_publication(&mut migration_client)
             .await
             .expect("replay current");
-        assert_eq!(get_schema_version(&client).await.unwrap(), 37);
+        assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
         assert_eq!(
             publication_marker(
                 &client,
@@ -9239,9 +9247,14 @@ mod postgres_integration_migrations {
             )
             .await
             .expect("remove the v52 marker from the fixture");
-        set_schema_version(&client, 51)
+        client
+            .execute(
+                "DELETE FROM schema_migrations WHERE name = 'bulk_manifests_added_at_index_pending'",
+                &[],
+            )
             .await
-            .expect("mark fixture as v51");
+            .expect("unrecord the v52 step so initialize_schema rebuilds it");
+        lower_schema_version(&client, 51).await;
         client
             .batch_execute(
                 "SET statement_timeout = '50ms';
@@ -9279,7 +9292,14 @@ mod postgres_integration_migrations {
         );
 
         // A restart that finds the columns and index but lost the marker.
-        set_schema_version(&client, 51).await.unwrap();
+        client
+            .execute(
+                "DELETE FROM schema_migrations WHERE name = 'bulk_manifests_added_at_index_pending'",
+                &[],
+            )
+            .await
+            .unwrap();
+        lower_schema_version(&client, 51).await;
         initialize_schema(&mut client)
             .await
             .expect("re-run v52 over an applied schema");
@@ -9630,7 +9650,14 @@ mod postgres_integration_migrations {
             )
             .await
             .unwrap();
-        set_schema_version(&client, 52).await.unwrap();
+        client
+            .execute(
+                "DELETE FROM schema_migrations WHERE name = 'search_index_composite_partial_fast_path'",
+                &[],
+            )
+            .await
+            .unwrap();
+        lower_schema_version(&client, 52).await;
         initialize_schema(&mut client).await.expect("v52 to v53");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
         assert_eq!(statement_timeout(&client).await, "777ms");
@@ -9685,7 +9712,14 @@ mod postgres_integration_migrations {
             .await
             .unwrap();
 
-        set_schema_version(&client, 52).await.unwrap();
+        client
+            .execute(
+                "DELETE FROM schema_migrations WHERE name = 'search_index_composite_partial_fast_path'",
+                &[],
+            )
+            .await
+            .unwrap();
+        lower_schema_version(&client, 52).await;
         initialize_schema(&mut client).await.expect("repeat v53");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
     }

@@ -4390,6 +4390,14 @@ mod postgres_integration {
             .execute("INSERT INTO schema_version (version) VALUES (37)", &[])
             .await
             .expect("stamp v37");
+        // The named ledger decides which steps run, so unrecord the v38 step too.
+        client
+            .execute(
+                "DELETE FROM schema_migrations WHERE name = 'search_index_slot2_columns'",
+                &[],
+            )
+            .await
+            .expect("unrecord the slot-2 step");
         drop(client);
 
         backend
@@ -4616,9 +4624,14 @@ mod postgres_integration {
     async fn postgres_integration_heals_outbox_on_upstream_numbered_database() {
         let backend = isolated_backend().await;
         let client = backend.get_client().await.expect("client");
+        // The database is already at the tip, so the steps the stamp leaves to
+        // run (v37 onward) replay over a finished schema. v42 builds its index
+        // with a plain `CREATE INDEX`, which a real v36 database has not got,
+        // so take it out as that database would be.
         client
             .batch_execute(
                 "DROP TABLE IF EXISTS subscription_outbox;
+                 DROP INDEX IF EXISTS idx_search_reference_target_id;
                  DELETE FROM schema_migrations;
                  UPDATE schema_version SET version = 36, flavour = NULL;",
             )
@@ -6431,6 +6444,10 @@ mod postgres_integration {
         "INSERT INTO bulk_export_progress (job_id, resource_type) VALUES ($1 || '-job', 'Patient')",
         "INSERT INTO bulk_export_files (job_id, resource_type, file_path) \
          VALUES ($1 || '-job', 'Patient', 'seed/out.ndjson')",
+        // Durable subscription outbox: carries the resource body, so an
+        // erasure has to take it too.
+        "INSERT INTO subscription_outbox (event_id, tenant_id, fhir_version, resource_type, resource_id, event_type, resource, envelope) \
+         VALUES (md5(random()::text || $1)::uuid, $1, 'R4', 'Patient', 'seed-p', 'create', '{}'::jsonb, '{}'::jsonb)",
     ];
 
     /// Tables with a `tenant_id` column in the live schema.
@@ -7653,6 +7670,8 @@ mod postgres_integration {
                                           last_updated DESC, resource_id ASC)
                          INCLUDE (value_quantity_value, value_quantity_unit)
                          WHERE value_quantity_value IS NOT NULL;
+                     DELETE FROM schema_migrations
+                         WHERE name = 'search_index_quantity_high';
                      DELETE FROM schema_version;
                      INSERT INTO schema_version (version) VALUES (55);",
                 )

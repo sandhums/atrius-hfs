@@ -1830,6 +1830,15 @@ mod es_integration {
 
         let progress = wait_finished(&op, &job).await;
         assert_eq!(progress.status, ReindexStatus::Cancelled, "{progress:?}");
+        // The page the run rewrote before the cancel went in through the bulk
+        // path, which never refreshes per request: reveal it before reading,
+        // as every other reindex test does, or the read races the next refresh.
+        {
+            use helios_persistence::core::SearchProvider;
+            es.ensure_writes_visible(&tenant, &["Patient"])
+                .await
+                .expect("ensure_writes_visible");
+        }
         assert_eq!(
             female_patient_ids(&es, &tenant).await,
             ["p1", "p2", "p3"],
@@ -3002,14 +3011,16 @@ mod es_integration {
         assert_eq!(created.version_id(), "1");
     }
 
-    /// CRUD writes use `refresh=wait_for`, so a search issued after `create`
-    /// returns must see the document (no sleep for index refresh).
+    /// With `write_refresh = wait_for`, a search issued after `create` returns
+    /// must see the document (no sleep for index refresh). The policy is opt-in
+    /// since it became configurable (the default is `false`), so ask for it and
+    /// use a refresh interval long enough that only the wait can reveal the write.
     #[tokio::test]
     async fn es_integration_create_is_searchable_before_write_returns() {
         use helios_persistence::core::SearchProvider;
         use helios_persistence::types::SearchQuery;
 
-        let backend = create_backend().await;
+        let backend = create_backend_with("1s", WriteRefreshPolicy::WaitFor).await;
         let tenant = create_tenant("wait-for-refresh");
         backend
             .create(
