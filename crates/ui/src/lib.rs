@@ -74,7 +74,7 @@ mod vd_complete;
 
 pub use bulk_import::set_bulk_submit_trusted_providers;
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
-pub use tenants::register_tenant_purge_output;
+pub use tenants::{register_tenant_purge_export_jobs, register_tenant_purge_output};
 
 #[doc(hidden)]
 pub use conformance::{
@@ -3867,6 +3867,7 @@ fn invalid_form_pane(
         // faithful to the caller's own host nonetheless.
         legend,
         needs_js: true, // #843: every caller's own inline render, always needs-js
+        too_large: false,
     }
 }
 
@@ -5260,6 +5261,11 @@ async fn resolve_terminology_reference(
     Some((target, concept_map))
 }
 
+/// The most distinct `depends-on` references one render of a Library's
+/// Tables card resolves: the number `$sql-run` accepts per Library by default
+/// (4 × the default `HFS_SOF_SQLQUERY_MAX_VDS` of 16).
+const MAX_RESOLVED_DEPENDENCIES: usize = 64;
+
 /// Resolves every dependency in `deps` via [`resolve_table_reference`],
 /// memoizing by `resource` so a dependency repeated under two labels — or
 /// two dependencies naming the same canonical URL — is only ever resolved
@@ -5268,6 +5274,11 @@ async fn resolve_terminology_reference(
 /// artifact's raw JSON (#842/04) — *Reads from*'s own render only needs the
 /// former; [`resolve_column_sources`] turns the pair into the table schemas
 /// the Columns card needs.
+///
+/// At most [`MAX_RESOLVED_DEPENDENCIES`] distinct references are looked up;
+/// each costs a read or search on the FHIR API and possibly the terminology
+/// server, so a Library declaring thousands would cost thousands of calls on
+/// every render of its page. The rest are shown as not looked up.
 async fn resolve_table_rows(
     state: &WebState,
     version: helios_fhir::FhirVersion,
@@ -5282,8 +5293,11 @@ async fn resolve_table_rows(
     let mut rows = Vec::with_capacity(deps.len());
     for dep in deps {
         if !cache.contains_key(&dep.resource) {
-            let resolved =
-                resolve_table_reference(state, version, tenant, &dep.resource, libraries).await;
+            let resolved = if cache.len() < MAX_RESOLVED_DEPENDENCIES {
+                resolve_table_reference(state, version, tenant, &dep.resource, libraries).await
+            } else {
+                (sql_libraries::TableTarget::Unresolved, None)
+            };
             cache.insert(dep.resource.clone(), resolved);
         }
         let (target, doc) = cache
@@ -5518,6 +5532,18 @@ fn table_row_view(i18n: &I18n, row: sql_libraries::TableRow, origin: &str) -> Ta
             link_href: None,
             link_label: None,
             detail: Some(i18n.t("lib-tables-target-not-a-table-detail")),
+            label: row.label,
+        },
+        sql_libraries::TableTarget::Unresolved => TableRowView {
+            chip: i18n.t("lib-tables-target-unresolved"),
+            chip_class: "failed",
+            link_href: None,
+            link_label: None,
+            detail: Some(i18n.t_arg(
+                "lib-tables-target-unresolved-detail",
+                "max",
+                MAX_RESOLVED_DEPENDENCIES as i64,
+            )),
             label: row.label,
         },
     }
@@ -9583,12 +9609,6 @@ const SERIES_COLORS: usize = 6;
 /// will chart. The default selection is smaller (the provider's three).
 const CHART_MAX_SERIES: usize = 6;
 
-/// Computes the SVG geometry for one resource type's cumulative series. `window`
-/// decides only the x-axis label format â€” a calendar date over daily buckets, a
-/// UTC clock time over intraday ones. Under a legend `focus` (#602) the y axis
-/// re-fits the focused series so a small type is legible next to a large one;
-/// the other series stay plotted at their true values, receded, and the plot
-/// clip-path cuts them where they exceed the focused scale.
 /// `value` as JSON that is safe as the raw text of a `<script>` element.
 ///
 /// serde_json escapes only quotes, backslashes and control characters, so a
@@ -9609,6 +9629,12 @@ fn json_for_script_element(value: &serde_json::Value) -> String {
     out
 }
 
+/// Computes the SVG geometry for one resource type's cumulative series. `window`
+/// decides only the x-axis label format â€” a calendar date over daily buckets, a
+/// UTC clock time over intraday ones. Under a legend `focus` (#602) the y axis
+/// re-fits the focused series so a small type is legible next to a large one;
+/// the other series stay plotted at their true values, receded, and the plot
+/// clip-path cuts them where they exceed the focused scale.
 fn build_chart(
     all: &[DashboardSeries],
     window: DashboardWindow,
