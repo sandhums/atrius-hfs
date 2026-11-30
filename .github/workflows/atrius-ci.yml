@@ -39,7 +39,10 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90"
+          # Workspace rust-version is 1.95 (edition 2024), so the old "1.90"
+          # pin could not build it. `stable` matches Helios's CI; the MSRV
+          # itself is checked daily by ci-extended.yml upstream.
+          toolchain: stable
           components: rustfmt
 
       - name: Cargo linker (lld)
