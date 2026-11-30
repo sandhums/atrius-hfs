@@ -1,0 +1,99 @@
+name: Atrius Docker-backed persistence tests
+
+# The Atrius gate (atrius-ci.yml) runs helios-persistence with R4,sqlite only,
+# and Helios's own workflows are skipped on the fork. The Postgres and
+# Elasticsearch integration suites are behind the `postgres` / `elasticsearch`
+# features, so a plain `cargo test` never builds them (see
+# docs/clinical-reasoning/upstream-merge.md, 29 Nov 2026: 13 tests had drifted
+# unnoticed). They start their own containers through testcontainers; the
+# GitHub-hosted Linux runners provide Docker.
+#
+# Triggers:
+#   * pull requests / pushes that touch crates/persistence (schema, migrations,
+#     purge and reindex are exactly where these suites catch drift);
+#   * nightly, against feat-clinical-reasoning. GitHub only fires `schedule`
+#     from the default branch's copy of this file, so the nightly leg starts
+#     once this file is on `main`;
+#   * manually (Actions -> Run workflow), on whichever branch is selected.
+#
+# MongoDB is not in this workflow: its suite needs a replica-set mongod and
+# HFS_TEST_MONGODB_URL (see the persistence section of the test-hfs skill).
+
+on:
+  push:
+    branches: [feat-clinical-reasoning]
+    paths:
+      - "crates/persistence/**"
+      - ".github/workflows/atrius-docker-tests.yml"
+  pull_request:
+    branches: [feat-clinical-reasoning, main]
+    paths:
+      - "crates/persistence/**"
+      - ".github/workflows/atrius-docker-tests.yml"
+  schedule:
+    - cron: "30 20 * * *" # 02:00 IST
+  workflow_dispatch:
+
+concurrency:
+  group: atrius-docker-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  docker-tests:
+    name: ${{ matrix.backend }}
+    if: github.repository_owner != 'HeliosSoftware'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: postgres
+            features: R4,sqlite,postgres
+          - backend: elasticsearch
+            features: R4,sqlite,elasticsearch
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          # A scheduled run has no branch of its own: it would test `main`.
+          ref: ${{ github.event_name == 'schedule' && 'feat-clinical-reasoning' || github.ref }}
+
+      - name: Install clang and lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      # Workspace rust-version is 1.95; `stable` satisfies it.
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo linker (lld)
+        run: |
+          mkdir -p ~/.cargo
+          rm -f ~/.cargo/config.toml
+          echo '[target.x86_64-unknown-linux-gnu]' >> ~/.cargo/config.toml
+          echo 'linker = "clang"' >> ~/.cargo/config.toml
+          echo 'rustflags = ["-C", "link-arg=-fuse-ld=lld"]' >> ~/.cargo/config.toml
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: atrius-docker-${{ matrix.backend }}
+
+      - name: Docker available
+        run: docker version
+
+      # --no-fail-fast: cargo otherwise stops at the first failing test
+      # binary and hides the rest.
+      - name: helios-persistence (${{ matrix.backend }}, all targets)
+        run: |
+          cargo test -p helios-persistence \
+            --features ${{ matrix.features }} \
+            --no-fail-fast

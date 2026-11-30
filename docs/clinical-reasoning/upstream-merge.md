@@ -61,6 +61,16 @@ cargo test -p helios-rest --features R4,sqlite
 cargo test -p helios-hts --features R4,sqlite
 ```
 
+The Postgres and Elasticsearch persistence suites are not in the commands above
+(their features are off by default). After a merge that touches
+`crates/persistence/`, run them, or let `.github/workflows/atrius-docker-tests.yml`
+do it (Actions → "Atrius Docker-backed persistence tests" → Run workflow). Needs Docker:
+
+```bash
+cargo test -p helios-persistence --features R4,sqlite,postgres      --no-fail-fast
+cargo test -p helios-persistence --features R4,sqlite,elasticsearch --no-fail-fast
+```
+
 Optional (requires running stack):
 
 ```bash
@@ -92,6 +102,7 @@ These paths rarely conflict with Helios and should stay on feature branches:
 
 ```
 .github/workflows/atrius-ci.yml
+.github/workflows/atrius-docker-tests.yml
 crates/cds-server/
 crates/fhir-valueset-gen/
 crates/fhir-terminology/
