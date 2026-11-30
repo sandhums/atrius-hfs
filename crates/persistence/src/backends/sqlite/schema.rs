@@ -16,7 +16,7 @@ use crate::core::schema_ledger::{
 use crate::error::StorageResult;
 
 /// Current schema version. Derived stamp: `SQLITE_STEPS.len() + 1`.
-pub const SCHEMA_VERSION: i32 = 51;
+pub const SCHEMA_VERSION: i32 = 52;
 
 pub use crate::core::schema_ledger::SCHEMA_FLAVOUR;
 
@@ -106,6 +106,7 @@ const SQLITE_STEPS: &[(&str, fn(&Connection) -> StorageResult<()>)] = &[
     ("bulk_submissions_updated_at", migrate_v46_to_v47),
     ("search_index_value_reference_target", migrate_v47_to_v48),
     ("search_index_quantity_high", migrate_v48_to_v49),
+    ("bulk_manifests_attempts", migrate_v49_to_v50),
     (OUTBOX_DEAD_LETTER_STEP, migrate_v26_to_v27),
 ];
 
@@ -2914,6 +2915,21 @@ fn migrate_v47_to_v48(conn: &Connection) -> StorageResult<()> {
             conn.execute(sql, [])
                 .map_err(|e| migration_err(format!("v48 create {name}: {e}")))?;
         }
+    }
+    Ok(())
+}
+
+/// Migrate from schema version 49 to version 50 (#2664): `bulk_manifests.attempts`,
+/// the claims a manifest has used. A claim past `HFS_BULK_SUBMIT_MAX_ATTEMPTS`
+/// fails the manifest instead of running it. Existing rows start at 0.
+fn migrate_v49_to_v50(conn: &Connection) -> StorageResult<()> {
+    let columns = table_columns(conn, "bulk_manifests")?;
+    if !columns.iter().any(|c| c == "attempts") {
+        conn.execute(
+            "ALTER TABLE bulk_manifests ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| migration_err(format!("v50 add attempts: {e}")))?;
     }
     Ok(())
 }

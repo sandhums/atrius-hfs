@@ -17,7 +17,7 @@ use crate::core::schema_ledger::{
 use crate::error::{BackendError, StorageResult};
 
 /// Current schema version. Derived stamp: `PG_STEPS.len() + 1`.
-pub const SCHEMA_VERSION: i32 = 60;
+pub const SCHEMA_VERSION: i32 = 61;
 
 pub use crate::core::schema_ledger::SCHEMA_FLAVOUR;
 
@@ -59,6 +59,8 @@ pub use crate::core::schema_ledger::SCHEMA_FLAVOUR;
 /// through `sof_terminology_tables` (index 50, `#2185`) and still runs
 /// `bulk_manifests_added_at_index_pending` and
 /// `search_index_composite_partial_fast_path`, then slot-2, phase, and `dead_at`.
+/// Helios v57 is `bulk_manifests_attempts` (`#2664`), placed right after
+/// Helios v56 `search_index_quantity_high` and before the fork-only tail.
 const PG_STEPS: &[&str] = &[
     "search_index_enhanced_columns",
     "resource_fts",
@@ -116,6 +118,7 @@ const PG_STEPS: &[&str] = &[
     "bulk_submissions_updated_at",
     "search_index_value_reference_target",
     "search_index_quantity_high",
+    "bulk_manifests_attempts",
     "search_index_slot2_columns",
     "bulk_manifests_phase_progress",
     OUTBOX_DEAD_LETTER_STEP,
@@ -609,6 +612,7 @@ async fn run_pg_step(
         "bulk_submissions_updated_at" => migrate_v53_to_v54(client).await,
         "search_index_value_reference_target" => migrate_v54_to_v55(client).await,
         "search_index_quantity_high" => migrate_search_index_quantity_high(client, fresh).await,
+        "bulk_manifests_attempts" => migrate_v56_to_v57(client).await,
         "search_index_slot2_columns" => migrate_v37_to_v38(client).await,
         "bulk_manifests_phase_progress" => migrate_v39_to_v40(client).await,
         OUTBOX_DEAD_LETTER_STEP => migrate_v38_to_v39(client).await,
@@ -857,6 +861,21 @@ async fn create_fts_tables(client: &deadpool_postgres::Client) -> StorageResult<
         )
         .await;
 
+    Ok(())
+}
+
+/// v56 -> v57 (#2664): `bulk_manifests.attempts`, the claims a manifest has
+/// used. A claim past `HFS_BULK_SUBMIT_MAX_ATTEMPTS` fails the manifest
+/// instead of running it. The default is a constant, so the `ALTER` rewrites
+/// nothing.
+async fn migrate_v56_to_v57(client: &deadpool_postgres::Client) -> StorageResult<()> {
+    client
+        .batch_execute(
+            "ALTER TABLE bulk_manifests
+                 ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0",
+        )
+        .await
+        .map_err(|e| pg_error(format!("Migration v56->v57 failed: {e}")))?;
     Ok(())
 }
 

@@ -16,7 +16,8 @@
 //!   list are skipped, and evaluation problems surface as warning issues
 //!   (never silent). An **empty** FHIRPath result counts as a pass, per
 //!   FHIR invariant semantics (the reference validator treats empty as a
-//!   failure — a known bug there).
+//!   failure — a known bug there). Constraints an evaluator did not reach
+//!   within its time budget are one error issue for the resource.
 //! - bindings: `strength: required` is always enforced (error). When
 //!   [`EffectHandlers::check_extensible_bindings`] is set, `extensible`
 //!   bindings are also checked and emit warnings. The coded shape is the
@@ -114,6 +115,10 @@ pub enum ConstraintOutcome {
     /// constraint ran. Surfaced once, as an error: a resource whose
     /// invariants were never checked must not pass as valid.
     ResourceNotLoaded(String),
+    /// The evaluator stopped before reaching this constraint: its time
+    /// budget for the resource ran out. All such constraints are reported
+    /// together as one error, for the same reason as `ResourceNotLoaded`.
+    BudgetExhausted(String),
 }
 
 /// Evaluates FHIRPath invariants against a resource. Implementations parse
@@ -243,9 +248,19 @@ fn execute_constraints(
         return;
     }
 
+    // Constraints the evaluator did not reach: one error for the resource
+    // after the issues of those it did, in place of an issue per constraint
+    // (a resource large enough to run out the budget has a lot of them).
+    let total = outcomes.len();
+    let mut not_reached: Option<(usize, String)> = None;
+
     for ((path, id, _, human, severity), outcome) in selected.iter().zip(outcomes) {
         match outcome {
             ConstraintOutcome::ResourceNotLoaded(_) => {}
+            ConstraintOutcome::BudgetExhausted(detail) => match &mut not_reached {
+                Some((count, _)) => *count += 1,
+                None => not_reached = Some((1, detail)),
+            },
             ConstraintOutcome::Passed => {}
             ConstraintOutcome::Failed => {
                 errors.push(
@@ -270,6 +285,15 @@ fn execute_constraints(
                 );
             }
         }
+    }
+
+    if let Some((count, detail)) = not_reached {
+        let root = selected[0].0.split('.').next().unwrap_or_default();
+        errors.push(ValidationError::new(
+            ErrorKind::FhirpathConstraint,
+            root.to_string(),
+            messages::constraints_not_reached(count, total, &detail),
+        ));
     }
 }
 

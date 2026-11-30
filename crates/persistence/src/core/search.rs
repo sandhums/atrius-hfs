@@ -512,6 +512,11 @@ pub trait SearchProvider: ResourceStorage {
     /// and MongoDB (an id-only drain of the matches, then their reference
     /// rows in the search index); `CompositeStorage` forwards it to its
     /// search provider.
+    ///
+    /// The read is one hop of a chain, so it has the hop's ceiling: an
+    /// implementation fails with `SearchError::TooManyResults` once it has
+    /// read more than `chain_resolver::max_hop_ids()` values, rather than
+    /// collecting every value of a wide hop.
     async fn search_reference_values(
         &self,
         tenant: &TenantContext,
@@ -860,7 +865,10 @@ where
     }
 
     let tenant_registry = provider.search_param_registry(tenant);
-    let extractor = SearchParameterExtractor::new(tenant_registry.clone());
+    // Includes extract `Reference` values only, which do not depend on the
+    // FHIR version; the version decides only which dates are `instant`s.
+    let extractor =
+        SearchParameterExtractor::new(tenant_registry.clone(), FhirVersion::default_enabled());
     let key = |r: &StoredResource| format!("{}/{}", r.resource_type(), r.id());
 
     // Don't re-include primary matches, nor anything the backend already
@@ -876,6 +884,8 @@ where
     }
 
     let mut included: Vec<StoredResource> = Vec::new();
+    // Stored references may name a type of any enabled FHIR version.
+    let known_types = crate::search::ResourceTypeScope::any_enabled();
 
     // No prior pass: behave exactly like the original single-entry-point
     // function (hop 1 applies every directive). A prior pass: hop 1 was
@@ -921,6 +931,17 @@ where
                                     ..
                                 } = v.value
                                 {
+                                    // The type is whatever precedes the `/` in
+                                    // the stored `Reference.reference`: data,
+                                    // not a checked name. A backend builds a
+                                    // storage name from the type it is asked
+                                    // to search (an Elasticsearch index
+                                    // expression, where `*` and `,` select
+                                    // other indices), so only a real resource
+                                    // type is followed (#2923).
+                                    if !known_types.contains(&t) {
+                                        continue;
+                                    }
                                     if let Some(target) = &directive.target_type {
                                         if &t != target {
                                             continue;

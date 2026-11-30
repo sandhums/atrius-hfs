@@ -453,15 +453,20 @@ impl SubscriptionEngine {
         }
     }
 
-    pub(crate) fn observe_write(&self, write: &helios_persistence::core::ResourceWrite) {
-        let Some(notice) = write.notice.as_ref().filter(|n| !n.resource_id.is_empty()) else {
-            return;
-        };
-        if tokio::runtime::Handle::try_current().is_err() {
-            debug!(resource_type = %write.resource_type, resource_id = %notice.resource_id, "No Tokio runtime; subscription event not dispatched");
-            return;
-        }
-        let view = EventView {
+    /// The notice of a committed write the engine can act on: one that names
+    /// a resource id.
+    fn write_notice(
+        write: &helios_persistence::core::ResourceWrite,
+    ) -> Option<&helios_persistence::core::WriteNotice> {
+        write.notice.as_ref().filter(|n| !n.resource_id.is_empty())
+    }
+
+    /// The committed write as an engine event.
+    fn write_view<'a>(
+        write: &'a helios_persistence::core::ResourceWrite,
+        notice: &'a helios_persistence::core::WriteNotice,
+    ) -> EventView<'a> {
+        EventView {
             tenant_id: &write.tenant,
             fhir_version: write.fhir_version,
             resource_type: &write.resource_type,
@@ -474,7 +479,39 @@ impl SubscriptionEngine {
             },
             resource: notice.resource.as_ref(),
             previous_resource: notice.previous.as_ref(),
+        }
+    }
+
+    /// With a durable outbox, every write reaches the engine later, from the
+    /// outbox worker. A topic write is applied to the topic registry now as
+    /// well: a Subscription written right after it is judged against that
+    /// registry (`subscription_authority`), and would otherwise be refused as
+    /// naming an unknown topic. Registering a topic is idempotent, so the
+    /// outbox replay of the same event changes nothing; Subscriptions are left
+    /// to the outbox so a requested one is activated (and handshaken) once.
+    pub(crate) fn observe_topic_write(&self, write: &helios_persistence::core::ResourceWrite) {
+        let Some(notice) = Self::write_notice(write) else {
+            return;
         };
+        let view = Self::write_view(write, notice);
+        match view.resource_type {
+            "SubscriptionTopic" => self.core.handle_topic_event(&view),
+            "Basic" => {
+                self.core.handle_r4_basic_topic_event(&view);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn observe_write(&self, write: &helios_persistence::core::ResourceWrite) {
+        let Some(notice) = Self::write_notice(write) else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            debug!(resource_type = %write.resource_type, resource_id = %notice.resource_id, "No Tokio runtime; subscription event not dispatched");
+            return;
+        }
+        let view = Self::write_view(write, notice);
         if let Some(activation) = self.handle_control(view) {
             if let Some(snapshot) = activation {
                 if self.scheduler.start(&self.core) {

@@ -138,6 +138,11 @@ mod ap_relations_suite;
 #[path = "search/date_period_suite.rs"]
 mod date_period_suite;
 
+/// The backend-agnostic suite for `instant` targets (#2962). Same `#[path]`
+/// arrangement.
+#[path = "search/date_instant_suite.rs"]
+mod date_instant_suite;
+
 /// The backend-agnostic suite for quantity `Range` targets (#2602).
 /// Same `#[path]` arrangement.
 #[path = "search/quantity_range_suite.rs"]
@@ -193,6 +198,11 @@ mod numeric_validation_suite;
 /// `#[path]` arrangement.
 #[path = "search/token_code_system_suite.rs"]
 mod token_code_system_suite;
+
+/// The backend-agnostic `[system]|` on a system-only Identifier or Coding
+/// suite (#2965). Same `#[path]` arrangement.
+#[path = "search/token_system_only_suite.rs"]
+mod token_system_only_suite;
 
 /// The backend-agnostic conditional `If-Match` suite (#1381). Same `#[path]`
 /// arrangement.
@@ -3300,8 +3310,9 @@ mod postgres_integration {
 
     /// Creates a PostgresBackend connected to the shared testcontainers PostgreSQL instance.
     ///
-    /// Schema is initialized once when the shared container starts; `init_schema()` is
-    /// idempotent (uses CREATE TABLE IF NOT EXISTS).
+    /// Schema is initialized once when the shared container starts; the backend
+    /// then reads the `search_index` layout that run recorded, so it queries
+    /// and writes the layout a server on a fresh database does.
     async fn create_backend() -> PostgresBackend {
         create_backend_with_max_connections(5).await
     }
@@ -3326,9 +3337,18 @@ mod postgres_integration {
             ..Default::default()
         };
 
-        PostgresBackend::new(config)
+        let backend = PostgresBackend::new(config)
             .await
-            .expect("Failed to create PostgresBackend")
+            .expect("Failed to create PostgresBackend");
+        // `shared_pg` initialized the schema on another instance, and only
+        // that instance learned the `search_index` layout. Without this the
+        // backend would read as the legacy layout and no test here would run
+        // the denormalized composite rows a fresh database uses (#2965).
+        backend
+            .load_index_layout()
+            .await
+            .expect("Failed to read the search_index layout");
+        backend
     }
 
     /// Default-sized pools share half of the server's `max_connections` (100 on
@@ -23560,6 +23580,35 @@ mod postgres_integration {
     }
 
     #[tokio::test]
+    async fn postgres_integration_purge_tenant_exports_removes_only_that_tenants_jobs() {
+        let _guard = BULK_EXPORT_TEST_LOCK.lock().await;
+        let backend = create_backend().await;
+        let gone_tenant = create_tenant("export-purge-gone");
+        let kept_tenant = create_tenant("export-purge-kept");
+        let gone = backend
+            .start_export(&gone_tenant, export_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        let kept = backend
+            .start_export(&kept_tenant, export_input(ExportRequest::system()))
+            .await
+            .unwrap();
+
+        let removed = backend
+            .purge_tenant_exports(gone_tenant.tenant_id().as_str())
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            backend
+                .get_export_status(&gone_tenant, &gone)
+                .await
+                .is_err()
+        );
+        assert!(backend.get_export_status(&kept_tenant, &kept).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn postgres_integration_export_claim_skip_locked() {
         let _guard = BULK_EXPORT_TEST_LOCK.lock().await;
         let backend = create_backend().await;
@@ -26037,9 +26086,15 @@ mod postgres_integration {
             data_dir: Some(data_dir),
             ..Default::default()
         };
-        PostgresBackend::new(config)
+        let backend = PostgresBackend::new(config)
             .await
-            .expect("Failed to create PostgresBackend")
+            .expect("Failed to create PostgresBackend");
+        // As in `create_backend`: follow the layout the shared schema records.
+        backend
+            .load_index_layout()
+            .await
+            .expect("Failed to read the search_index layout");
+        backend
     }
 
     /// Forces `count` physical connections into existence and back into the
@@ -27686,6 +27741,7 @@ mod postgres_integration {
     impl helios_persistence::core::SubmitInputFetcher for FixedBookkeepingMeasurementFetcher {
         async fn fetch_manifest(
             &self,
+            _tenant: &helios_persistence::TenantId,
             _url: &str,
             _headers: &[(String, String)],
             _oauth: &[String],
@@ -27704,6 +27760,7 @@ mod postgres_integration {
 
         async fn open_file_stream(
             &self,
+            _tenant: &helios_persistence::TenantId,
             url: &str,
             _headers: &[(String, String)],
             _requires_access_token: bool,
@@ -34555,6 +34612,7 @@ mod postgres_integration {
     impl helios_persistence::core::SubmitInputFetcher for IndependentShutdownFetcher {
         async fn fetch_manifest(
             &self,
+            _tenant: &helios_persistence::TenantId,
             _url: &str,
             _request_headers: &[(String, String)],
             _oauth_metadata_urls: &[String],
@@ -34566,6 +34624,7 @@ mod postgres_integration {
 
         async fn open_file_stream(
             &self,
+            _tenant: &helios_persistence::TenantId,
             url: &str,
             _request_headers: &[(String, String)],
             _requires_access_token: bool,
@@ -36477,6 +36536,66 @@ mod postgres_integration {
             .await;
     }
 
+    /// #2962: an `instant` written to the second was indexed as the whole
+    /// second, so `eq…:00.000Z` missed it and `gt…:00.500Z` found it. It is
+    /// the point `[t, t + 1 µs)` now; a `dateTime` keeps its range.
+    #[tokio::test]
+    async fn postgres_integration_date_instant_targets_are_points() {
+        let backend = create_backend().await;
+        super::date_instant_suite::instant_targets_are_points(
+            &backend,
+            &unique_base("date_instant"),
+        )
+        .await;
+    }
+
+    /// [`create_backend`] configured for `version`, with that version's
+    /// search parameters loaded.
+    async fn create_backend_for(version: FhirVersion) -> PostgresBackend {
+        let mut config = create_backend().await.config().clone();
+        config.fhir_version = version;
+        PostgresBackend::new(config)
+            .await
+            .expect("Failed to create PostgresBackend")
+    }
+
+    /// #2962: the backend's configured FHIR version decides which elements
+    /// are `instant`s; R6 makes `DiagnosticReport.issued` a `dateTime`.
+    #[cfg(feature = "R6")]
+    #[tokio::test]
+    async fn postgres_integration_date_instant_types_follow_an_r6_backend() {
+        let backend = create_backend_for(FhirVersion::R6).await;
+        super::date_instant_suite::r6_backend_types_by_r6(
+            &backend,
+            &unique_base("date_instant_r6"),
+        )
+        .await;
+    }
+
+    /// The R4 control for the R6 case.
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn postgres_integration_date_instant_types_follow_an_r4_backend() {
+        let backend = create_backend_for(FhirVersion::R4).await;
+        super::date_instant_suite::r4_backend_types_by_r4(
+            &backend,
+            &unique_base("date_instant_r4"),
+        )
+        .await;
+    }
+
+    /// R5's `ImagingSelection.issued`, an `instant` that R4 does not have.
+    #[cfg(feature = "R5")]
+    #[tokio::test]
+    async fn postgres_integration_date_instant_types_follow_an_r5_backend() {
+        let backend = create_backend_for(FhirVersion::R5).await;
+        super::date_instant_suite::r5_backend_types_by_r5(
+            &backend,
+            &unique_base("date_instant_r5"),
+        )
+        .await;
+    }
+
     /// #2602: `gt`/`ge`/`eb` filter on `value_quantity_high`, so a selective
     /// one must be served by `idx_search_quantity_high`, not a scan.
     #[tokio::test]
@@ -37765,6 +37884,18 @@ mod postgres_integration {
         super::token_code_system_suite::system_qualified_tokens_in_chains(
             &backend,
             &unique_base("token_code_system_chain"),
+        )
+        .await;
+    }
+
+    /// #2965: `system|` matches an Identifier with no value and a Coding with
+    /// no code.
+    #[tokio::test]
+    async fn postgres_integration_system_only_tokens_match_system_pipe() {
+        let backend = create_backend().await;
+        super::token_system_only_suite::system_only_tokens_match_system_pipe(
+            &backend,
+            &unique_base("token_system_only"),
         )
         .await;
     }

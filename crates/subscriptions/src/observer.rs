@@ -76,8 +76,9 @@ fn resource_event(event: &WriteEvent) -> Option<ResourceEvent> {
 impl WriteObserver for SubscriptionWriteObserver {
     fn on_write(&self, event: &WriteEvent) {
         match event {
-            WriteEvent::Resource(_) if self.engine.has_outbox() => {
+            WriteEvent::Resource(write) if self.engine.has_outbox() => {
                 // The SQL backend wrote the outbox row in this resource transaction.
+                self.engine.observe_topic_write(write);
                 self.engine.enqueue_resource_event();
             }
             WriteEvent::Resource(write) => self.engine.observe_write(write),
