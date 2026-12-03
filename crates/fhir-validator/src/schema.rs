@@ -284,7 +284,9 @@ pub struct Match {
     /// `ValidationOptions::resolution_resources` the caller supplied.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
-    /// The pattern / binding / profile / type / exists / extension payload.
+    /// The pattern / binding / profile / type / exists / extension payload. A
+    /// `type`, `profile` or `binding` leaf is a string, or an array of strings
+    /// that match when any one does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
     /// Match against the resolved reference target instead of the reference

@@ -75,6 +75,10 @@ pub(super) struct Node {
     /// `type[].profile` URLs from the ElementDefinition (used when emitting
     /// `profile` slice matchers; not part of the finalized schema IR).
     pub type_profiles: Vec<String>,
+    /// What a slice ED declares for the slice root. Boxed for the same reason
+    /// as `schema`: [`finalize`] moves a `Node` through every recursion frame,
+    /// and the half-stack depth test pins how large a frame may be.
+    pub declared: Option<Box<DeclaredType>>,
     /// Slicing declaration from the sliced element's own ED.
     pub discriminators: Vec<EdDiscriminator>,
     pub slicing_rules: Option<String>,
@@ -82,6 +86,17 @@ pub(super) struct Node {
     /// `max: "0"` — the element is prohibited; recorded on the parent's
     /// `excluded` and the subtree is dropped.
     pub dead: bool,
+}
+
+/// The type a slice ED declares for the slice root (`Observation.hasMember:x`
+/// carrying `type: Reference(Patient)`). A slice ED's shape is consumed as
+/// slice bounds, so this never reaches `schema.type_` / `schema.refers`; slice
+/// matchers still need it for `$this` and `resolve()` discriminators. It is not
+/// part of the emitted schema.
+#[derive(Debug)]
+pub(super) struct DeclaredType {
+    pub type_code: String,
+    pub target_profiles: Vec<String>,
 }
 
 impl Node {
@@ -159,6 +174,18 @@ pub(super) fn apply(root: &mut Node, segments: &[Segment], ed: &Ed, warnings: &m
             // Matched against instance `extension.url`, which never carries
             // the `|version` a pinned profile (`pin-canonicals`) adds.
             slice.extension_profile = Some(strip_canonical_version(profile).to_string());
+        }
+        // The slice ED's declared type feeds `$this` / `resolve()` matchers.
+        // It is kept off the slice schema so the emitted slice is unchanged.
+        if let Some(first) = ed.types.first() {
+            slice.node.declared = Some(Box::new(DeclaredType {
+                type_code: ed
+                    .value_type_override()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| first.effective_code()),
+                target_profiles: first.target_profile.clone(),
+            }));
+            slice.node.type_profiles = first.profile.clone();
         }
         // Value-level keywords on the slice ED itself apply to the slice
         // schema (shape/cardinality were consumed above as slice bounds).
@@ -437,6 +464,7 @@ pub(super) fn finalize(node: Node, warnings: &mut Vec<String>) -> Option<Box<Fhi
         element_name: _,
         mut schema,
         type_profiles: _,
+        declared: _,
         children,
         slices,
         discriminators,

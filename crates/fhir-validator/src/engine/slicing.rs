@@ -75,7 +75,7 @@ pub(super) fn validate_slices(
                 if name == DEFAULT_SLICE {
                     continue;
                 }
-                if slice_matches_with_reslice(ctx, &slicing, name, slice, item) {
+                if slice_matches_with_reslice(ctx, &slicing, slice, item) {
                     *counters.get_mut(name).expect("counter exists") += 1;
                     item_matches[index].push(name.clone());
                 }
@@ -216,12 +216,12 @@ pub(super) fn validate_slices(
 }
 
 /// Reslice-aware match: a child slice `parent/child` only matches when the
-/// parent slice also matches the item. Constraining slices without their own
-/// matcher inherit the same-named parent's matcher when present.
+/// parent slice also matches the item. A constraining slice with no matcher of
+/// its own matches nothing; it does not inherit one. The converter relies on
+/// this and drops `min` from any slice that can never match.
 fn slice_matches_with_reslice(
     ctx: &WalkCtx<'_>,
     slicing: &Slicing,
-    _name: &str,
     slice: &Slice,
     item: &Value,
 ) -> bool {
@@ -239,8 +239,7 @@ fn slice_matches_with_reslice(
         return true;
     }
     if slice.match_.is_none() && slice.slice_is_constraining == Some(true) {
-        // Inherit matcher from a same-named non-constraining sibling/parent
-        // declaration if present in this layer (rare); otherwise match nothing.
+        // No inheritance from a same-named slice on a parent schema.
         return false;
     }
     slice_matches_ctx(ctx, slice, item)
@@ -343,6 +342,10 @@ fn typed_match(
     leaf: fn(Option<&WalkCtx<'_>>, &Value, &str) -> bool,
 ) -> bool {
     match expected {
+        // Several candidates (`Reference(Patient | Group)`): any one will do.
+        Value::Array(options) => options
+            .iter()
+            .any(|option| typed_match(ctx, item, option, resolve_ref, leaf)),
         Value::String(want) => {
             if resolve_ref {
                 let Some(ctx) = ctx else {
@@ -622,12 +625,18 @@ fn profile_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, profile: &str) -> bo
     false
 }
 
+/// A ValueSet canonical (`http://…`, `https://…`, `urn:oid:…`) as opposed to an
+/// inline code. A code may itself contain `/` (`mg/dL`), so that is no test.
+fn is_canonical(needle: &str) -> bool {
+    needle.starts_with("http://") || needle.starts_with("https://") || needle.starts_with("urn:")
+}
+
 /// Binding discriminator: an inline code matches Coding / code / CodeableConcept
 /// as before. A ValueSet canonical expands against the walk's offline
 /// terminology; otherwise only a literal URL on the instance matches
 /// (extended-fixture contract).
 fn binding_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, needle: &str) -> bool {
-    if needle.contains('/') {
+    if is_canonical(needle) {
         if let Some(tx) = ctx.and_then(|c| c.terminology.as_deref())
             && let Some(coded) = crate::effects::coded_value(item, None)
             && tx.member(needle, &coded) == Some(true)
@@ -778,6 +787,62 @@ mod slice_match_tests {
             &json!({ "system": "http://y", "code": "a" })
         ));
         assert!(!slice_matches(&s, &json!({ "reference": "Patient/1" })));
+    }
+
+    #[test]
+    fn a_type_or_profile_array_matches_when_any_candidate_does() {
+        let by_type = slice(json!({
+            "match": { "type": "type", "value": ["Patient", "Group"] }
+        }));
+        assert!(slice_matches(&by_type, &json!({ "resourceType": "Group" })));
+        assert!(!slice_matches(
+            &by_type,
+            &json!({ "resourceType": "Device" })
+        ));
+
+        let by_profile = slice(json!({
+            "match": { "type": "profile", "value": ["http://a", "http://b"] }
+        }));
+        assert!(slice_matches(
+            &by_profile,
+            &json!({ "meta": { "profile": ["http://b"] } })
+        ));
+        assert!(!slice_matches(
+            &by_profile,
+            &json!({ "meta": { "profile": ["http://c"] } })
+        ));
+
+        // Nested under a path, the array still reads as any-of at the leaf.
+        let nested = slice(json!({
+            "match": { "type": "type", "value": { "resource": ["Patient", "Group"] } }
+        }));
+        assert!(slice_matches(
+            &nested,
+            &json!({ "resource": { "resourceType": "Group" } })
+        ));
+        assert!(!slice_matches(&nested, &json!({ "resource": {} })));
+    }
+
+    #[test]
+    fn a_binding_code_containing_a_slash_is_still_a_code() {
+        // `mg/dL` is a code, not a ValueSet canonical.
+        let s = slice(json!({ "match": { "type": "binding", "value": "mg/dL" } }));
+        assert!(slice_matches(&s, &json!({ "code": "mg/dL" })));
+        assert!(!slice_matches(&s, &json!({ "code": "mg" })));
+    }
+
+    #[test]
+    fn a_urn_value_set_is_a_canonical_not_a_code() {
+        let s = slice(json!({
+            "match": { "type": "binding", "value": "urn:oid:2.16.840.1.113883.1.11.1" }
+        }));
+        // Read as a canonical, so the literal-URL contract applies: an instance
+        // carrying it matches. Read as an inline code, it never could.
+        assert!(slice_matches(
+            &s,
+            &json!({ "system": "urn:oid:2.16.840.1.113883.1.11.1", "code": "x" })
+        ));
+        assert!(!slice_matches(&s, &json!({ "code": "x" })));
     }
 
     #[test]
