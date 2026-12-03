@@ -446,7 +446,9 @@ fn build_pattern_match(
                     RSeg::Extension(_) => unreachable!("extension paths handled above"),
                 })
                 .collect();
-            insert_nested(&mut pattern, &keys, constant);
+            // `node` is the sliced element; resolved keys (not the raw
+            // discriminator path) decide which segments repeat.
+            insert_nested(node, &mut pattern, &keys, constant);
         }
     }
 
@@ -497,7 +499,8 @@ fn build_extension_match(node: &super::tree::Node, segs: &[DSeg]) -> Option<Matc
         constant
     } else {
         let mut map = Map::new();
-        insert_nested(&mut map, &tail_keys, constant);
+        let start = extension_pattern_root(node, segs).unwrap_or(node);
+        insert_nested(start, &mut map, &tail_keys, constant);
         Value::Object(map)
     };
 
@@ -590,20 +593,86 @@ fn match_value_from_rsegs(rsegs: &[RSeg], leaf: Value) -> Value {
         return leaf;
     }
     let mut map = Map::new();
-    insert_nested(&mut map, &keys, leaf);
+    // Typed matchers walk objects; they fan out over an instance array
+    // themselves, so this nesting stays an object even when a segment repeats.
+    nest_object(&mut map, &keys, leaf);
     Value::Object(map)
 }
 
-/// `insert_nested(map, ["a", "b"], v)` → `{a: {b: v}}` (merging siblings).
-fn insert_nested(map: &mut Map<String, Value>, keys: &[&str], value: Value) {
+/// `{a: {b: v}}`, merging siblings. No array wrapping.
+fn nest_object(map: &mut Map<String, Value>, keys: &[&str], value: Value) {
     let (last, init) = keys.split_last().expect("non-empty key path");
     let mut current = map;
     for key in init {
         current = current
-            .entry(key.to_string())
+            .entry((*key).to_string())
             .or_insert_with(|| Value::Object(Map::new()))
             .as_object_mut()
             .expect("nested pattern segment is an object");
     }
-    current.insert(last.to_string(), value);
+    current.insert((*last).to_string(), value);
+}
+
+/// The node tail keys of an `extension()` discriminator are relative to:
+/// the extension slice selected by the leading `extension('url')` chain.
+fn extension_pattern_root<'a>(
+    node: &'a super::tree::Node,
+    segs: &[DSeg],
+) -> Option<&'a super::tree::Node> {
+    let mut current = node;
+    for seg in segs {
+        match seg {
+            DSeg::Extension(url) => {
+                let ext = current.children.get("extension")?;
+                current = &find_extension_slice(ext, url)?.node;
+            }
+            _ => break,
+        }
+    }
+    Some(current)
+}
+
+/// Nest `value` under `keys`, merging sibling discriminators into one object.
+/// A segment the slice subtree marks `array` is wrapped in an array, and
+/// later siblings join that same item, so `coding.code` + `coding.system` on
+/// a repeating `coding` compiles to `{coding: [{code, system}]}` rather than
+/// an object an instance array can never match (#3402). A segment whose
+/// shape the differential does not mark stays an object; slice matching then
+/// treats one array item as enough.
+fn insert_nested(
+    node: &super::tree::Node,
+    map: &mut Map<String, Value>,
+    keys: &[&str],
+    value: Value,
+) {
+    let (last, init) = keys.split_last().expect("non-empty key path");
+    let mut current_node = Some(node);
+    let mut current = map;
+    for key in init {
+        current_node = current_node.and_then(|n| n.children.get(*key));
+        let repeats = current_node.is_some_and(|n| n.schema.array == Some(true));
+        let nested = current.entry((*key).to_string()).or_insert_with(|| {
+            let object = Value::Object(Map::new());
+            if repeats {
+                Value::Array(vec![object])
+            } else {
+                object
+            }
+        });
+        current = if repeats {
+            nested.as_array_mut().and_then(|items| items.first_mut())
+        } else {
+            Some(nested)
+        }
+        .and_then(Value::as_object_mut)
+        .expect("nested pattern segment is an object");
+    }
+    let leaf = current_node.and_then(|n| n.children.get(*last));
+    let repeats = leaf.is_some_and(|n| n.schema.array == Some(true));
+    let value = if repeats && !value.is_array() {
+        Value::Array(vec![value])
+    } else {
+        value
+    };
+    current.insert((*last).to_string(), value);
 }

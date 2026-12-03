@@ -34,7 +34,7 @@
 //! carries `pattern`/`fixed`.
 
 use super::errors::{self, ErrorKind};
-use super::walk::{SchemaSet, WalkCtx, add_schemas_to_set, is_partial_match, validate_node};
+use super::walk::{SchemaSet, WalkCtx, add_schemas_to_set, is_slice_match, validate_node};
 use crate::schema::{Match, Slice, Slicing};
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -269,7 +269,10 @@ fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> 
             return true;
         };
         return match match_.type_.as_deref().unwrap_or("pattern") {
-            "pattern" => is_partial_match(item, value),
+            // value and pattern discriminators both compile to this matcher.
+            // is_slice_match, not is_partial_match: a path through a repeating
+            // element matches when one array item does (#3402).
+            "pattern" => is_slice_match(item, value),
             "type" => typed_match(ctx, item, value, resolve_ref, type_leaf),
             "profile" => typed_match(ctx, item, value, resolve_ref, profile_leaf),
             "binding" => typed_match(ctx, item, value, resolve_ref, binding_leaf),
@@ -281,10 +284,10 @@ fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> 
     }
     if let Some(schema) = &slice.schema {
         if let Some(pattern) = &schema.pattern {
-            return is_partial_match(item, pattern);
+            return is_slice_match(item, pattern);
         }
         if let Some(fixed) = &schema.fixed {
-            return is_partial_match(item, fixed);
+            return is_slice_match(item, fixed);
         }
     }
     false
@@ -351,8 +354,19 @@ fn typed_match(
             leaf(ctx, item, want)
         }
         Value::Object(map) => map.iter().all(|(key, nested)| {
-            focus_child(item, key)
-                .is_some_and(|child| typed_match(ctx, child, nested, resolve_ref, leaf))
+            let Some(child) = focus_child(item, key) else {
+                return false;
+            };
+            // A type/profile/binding path through a repeating element: one
+            // item satisfying the nested expectation is enough, same as a
+            // pattern discriminator (#3402).
+            if let Value::Array(items) = child {
+                items
+                    .iter()
+                    .any(|el| typed_match(ctx, el, nested, resolve_ref, leaf))
+            } else {
+                typed_match(ctx, child, nested, resolve_ref, leaf)
+            }
         }),
         _ => false,
     }
@@ -506,7 +520,7 @@ fn extension_matches(item: &Value, matcher: &Value) -> bool {
             return extension_matches(e, nested);
         }
         match matcher.get("pattern") {
-            Some(pattern) => is_partial_match(e, pattern),
+            Some(pattern) => is_slice_match(e, pattern),
             None => true,
         }
     })
