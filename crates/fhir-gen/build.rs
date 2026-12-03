@@ -24,9 +24,18 @@ fn main() {
     // Create the resources directory if it doesn't exist
     fs::create_dir_all(&resources_dir).expect("Failed to create resources directory");
 
-    // Check if download metadata exists and is recent (skip download if less than 24 hours old)
+    // A checked-in snapshot stays put. The old 24-hour marker rewrote the
+    // tracked definitions whenever it aged out. Set HELIOS_R6_REFRESH=1 to
+    // replace them, and regenerate `r6.rs` from that same download.
     let metadata_path = resources_dir.join("download_metadata.json");
-    if let Ok(metadata) = fs::metadata(&metadata_path) {
+    let refresh = std::env::var("HELIOS_R6_REFRESH").ok().as_deref() == Some("1");
+    if !refresh && resources_dir.join("version.info").is_file() {
+        println!(
+            "cargo:warning=R6 definitions are the checked-in snapshot; set HELIOS_R6_REFRESH=1 to replace them"
+        );
+        return;
+    }
+    if !refresh && let Ok(metadata) = fs::metadata(&metadata_path) {
         if let Ok(modified) = metadata.modified() {
             if let Ok(duration) = modified.elapsed() {
                 if duration.as_secs() < 86400 {

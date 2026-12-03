@@ -25,10 +25,19 @@ fn main() {
     fs::create_dir_all(&json_resources_dir).expect("Failed to create JSON resources directory");
     fs::create_dir_all(&xml_resources_dir).expect("Failed to create XML resources directory");
 
-    // Check if test data is recent (skip download if less than 24 hours old)
-    // Use a marker file to track when we last downloaded
+    // A checked-in snapshot stays put. The old 24-hour marker rewrote every
+    // tracked example whenever it aged out, which is a different build from
+    // the one `r6.rs` was generated from. Set HELIOS_R6_REFRESH=1 to replace it.
     let marker_path = json_resources_dir.join(".download_marker");
-    if let Ok(metadata) = fs::metadata(&marker_path)
+    let refresh = std::env::var("HELIOS_R6_REFRESH").ok().as_deref() == Some("1");
+    if !refresh && json_resources_dir.join("patient.profile.json").is_file() {
+        println!(
+            "cargo:warning=R6 test data is the checked-in snapshot; set HELIOS_R6_REFRESH=1 to replace it"
+        );
+        return;
+    }
+    if !refresh
+        && let Ok(metadata) = fs::metadata(&marker_path)
         && let Ok(modified) = metadata.modified()
         && let Ok(duration) = modified.elapsed()
         && duration.as_secs() < 86400

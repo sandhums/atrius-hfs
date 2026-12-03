@@ -30,16 +30,14 @@ fn main() {
 
     let output_path = data_dir.join("search-parameters-r6.json");
 
-    // Check if the file already exists and is recent (skip download if less than 24 hours old)
-    if let Ok(metadata) = fs::metadata(&output_path)
-        && let Ok(modified) = metadata.modified()
-        && let Ok(duration) = modified.elapsed()
-    {
-        // Skip if file was modified less than 24 hours ago
-        if duration.as_secs() < 86400 {
-            println!("cargo:warning=R6 search parameters file is recent, skipping download");
-            return;
-        }
+    // Keep a file that is already there. A 24-hour mtime check replaced it
+    // on the next compile. Set HELIOS_R6_REFRESH=1 to download again.
+    let refresh = std::env::var("HELIOS_R6_REFRESH").ok().as_deref() == Some("1");
+    if !refresh && output_path.is_file() {
+        println!(
+            "cargo:warning=R6 search parameters are already present; set HELIOS_R6_REFRESH=1 to replace them"
+        );
+        return;
     }
 
     println!("cargo:warning=Downloading R6 search parameters from HL7 build server");

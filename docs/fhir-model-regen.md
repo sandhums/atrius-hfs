@@ -77,8 +77,14 @@ and skips the per-version files.
 
 **Do not commit** unless you intend a spec-fixture bump
 
-- `crates/fhir-gen/resources/R6/*` (live download during `cargo build -p helios-fhir-gen --features R6`)
-- `crates/fhir/tests/data/{json,xml}/R6/*` (same class of churn)
+- `crates/fhir-gen/resources/R6/*`
+- `crates/fhir/tests/data/{json,xml}/R6/*`
+
+Ordinary `cargo` builds with the `R6` feature keep the checked-in snapshot.
+`HELIOS_R6_REFRESH=1` downloads the current `build.fhir.org` build and will
+dirty those trees. That download is ahead of Helios until Helios commits it.
+Throw it away with `git restore --source=HEAD --worktree` on the two trees.
+A real bump refreshes definitions, examples, and `r6.rs` from the same build.
 
 ## Confirming upstream shape actually landed
 
