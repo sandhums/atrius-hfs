@@ -17,7 +17,7 @@
         "path": "Observation.category",
         "max": "*",
         "slicing": {
-          "discriminator": [{ "type": "binding", "path": "$this" }],
+          "discriminator": [{ "type": "value", "path": "$this" }],
           "rules": "open"
         }
       },

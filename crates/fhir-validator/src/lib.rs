@@ -50,8 +50,11 @@
 //!   `resolve()` follows References in the instance (`contained`, Bundle
 //!   entries) and in `ValidationOptions::resolution_resources` (store prefetch
 //!   from REST). An unresolved reference does not match. The engine never hits
-//!   storage itself. Binding discriminators that name a ValueSet canonical
-//!   expand against `ValidationOptions::slice_terminology` (package layers,
+//!   storage itself. `binding` comes from a `value`/`pattern` discriminator
+//!   whose slice has a required binding and no constant (the R5/R6 definition;
+//!   FHIR has no binding discriminator type); R5/R6 `position` discriminators
+//!   are not translated. A binding matcher that names a ValueSet canonical
+//!   expands against `ValidationOptions::slice_terminology` (package layers,
 //!   then core). With only `slice_binding_version` set, the walk uses that
 //!   version's embedded core pack. HFS write/`$validate` passes the request
 //!   version's offline terminology. Mixed-kind discriminator sets AND as
