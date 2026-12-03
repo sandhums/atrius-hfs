@@ -141,12 +141,18 @@ crates/persistence/
 crates/sof/
 crates/hts/          # take main, then re-apply the HTS keep-list. Never `checkout --theirs` on sqlite/value_set.rs
 crates/hfs/          # ValidationService is constructed inside helios-rest build_app
+crates/fhir/src/r4.rs
+crates/fhir/src/r4b.rs
+crates/fhir/src/r5.rs
+crates/fhir/src/r6.rs
 crates/fhirpath/     # except terminology_client extensions listed below
 crates/audit/
 crates/subscriptions/
 docker/
 .github/
 ```
+
+Generated FHIR models are Helios flat files (`r4.rs`, `r4b.rs`, `r5.rs`, `r6.rs`) as of 3 Dec 2026. Nothing Atrius-specific lives in them. Do not bring back `crates/fhir/src/r4/` (or `r4b/`, `r5/`, `r6/`) beside the flat file — rustc error E0761. A merge that offers both: delete the directory and take the flat file. Regeneration, when a generator change needs it, already writes the flat file. See [fhir-model-regen.md](../fhir-model-regen.md).
 
 Taking an old feat version of these files **removes** upstream features (bulk-submit, SOF REST, FHIRPath `resolve()`, HTS import performance, etc.).
 
@@ -211,6 +217,14 @@ evaluated. Remaining limitations (not a second engine):
 
 SQLite URL→`system_id` and CodeSystem language memos live on `SqliteTerminologyBackend` (`cs_system_id_cache`, `cs_language_cache`). `invalidate_caches` is exhaustive and is the only invalidation. Do not restore process-wide `OnceLock` maps (`SYSTEM_ID_CACHE`, `invalidate_cs_id_cache`, `invalidate_cs_language_cache`). Helios keys a static by database path and skips in-memory databases; this fork does not. `resolve_system_id_cached` in `sqlite/value_set.rs` must call `backend.cs_system_id_cache()`. A field that is only cleared, while lookups read a static, is the bug from 26 Nov 2026 (`5240cca91` took main's file whole).
 
+Already upstream. Do not re-apply these on a conflict; taking `main` is the whole fix:
+
+- ICD dotted-code `is-a` fast path — Helios `#2114` `ecl::evaluate_hierarchy` (18 Oct 2026).
+- Hierarchical `$expand` cycle guard and `/import` closure rebuild — Helios `#2125` (19 Oct 2026). Chunked loaders still pass `defer_closure=true` on non-final chunks and poll `finalize=true`.
+- DELETE of an import-only resource returning 204 — Helios instance identity (25 Oct 2026). An id that exists nowhere is Helios's 404.
+
+Still re-apply: the BCP 47 calls below, ECL + FTS typeahead, `:in` expand paging in `helios-terminology-client`, and RF2 `--extends`.
+
 `crates/hts/src/backends/sqlite/value_set.rs` conflicts often. Do not `git checkout --theirs` or `git checkout MERGE_HEAD --` that file. Take Helios's new hunks (for example `expansion_too_costly`) onto the fork file and keep the Atrius `crate::bcp47::` calls. All eleven:
 
 - `validate_code`: `validate_all_languages_code` before the stored-ValueSet lookup
@@ -259,7 +273,8 @@ Merge carefully — do **not** replace the whole file with an old feat copy (you
 | File | Atrius change |
 |------|----------------|
 | `src/discovery.rs` | Expanded SMART scopes/capabilities when authorize endpoint is configured |
-| `src/principal.rs` | Keep `fhir_user`. Struct is `#[non_exhaustive]`; Helios tests must use `Principal::stub(subject, scopes)` (then `.with_issuer` / `.with_tenant_id` as needed). Do not restore field-by-field literals. |
+| `src/principal.rs` | `fhirUser` is Helios `LaunchContext.fhir_user` on both sides (`Principal` derives `Default`). Do not restore a top-level `fhir_user` field or `#[non_exhaustive]`. Keep `Principal::stub`, `with_issuer`, `with_tenant_id`, `with_fhir_user` (writes the launch context), and `audit_agent_identity`. Helios tests use `stub()` chains, not field-by-field literals. |
+| `src/config.rs` | Keep `HFS_AUTH_REQUIRE_TENANT_CLAIM`: a token with no usable tenant claim is rejected. That is not Helios `HFS_TENANT_STRICT_VALIDATION` (URL and header tenant disagree). Keep Redis JTI settings and `HFS_AUTH_INSECURE_TLS`. |
 | `src/jti/revocation.rs` | Keep Redis deny-list: `ConnectionManager`, per-request timeout, `requires_jti`, fail-closed `RevocationUnavailable`. Do not restore a replay cache. |
 
 ### `crates/subscriptions`
@@ -290,7 +305,7 @@ Keep Atrius outbox, heartbeat, and `fhirPathCriteria` evaluation. Take Helios `w
 
 | Conflict location | Resolution |
 |-------------------|------------|
-| `crates/fhir/src/r4.rs` (Helios) vs `crates/fhir/src/r4/` (this fork) | Keep the **directory**. Do not take Helios's flat `r4.rs` (E0761 if it sits beside `r4/`). There is no `r4/terminology/`. If Helios's `r*.rs` changed more than buildId, regenerate — [fhir-model-regen.md](../fhir-model-regen.md) |
+| `crates/fhir/src/r4.rs` (and `r4b.rs`, `r5.rs`, `r6.rs`) | Take **Helios's flat file**. Delete a leftover `r4/` (or `r4b/`, `r5/`, `r6/`) directory — E0761 if it sits beside the flat file. Do not regenerate into directories. [fhir-model-regen.md](../fhir-model-regen.md) |
 | `crates/hts/src/backends/sqlite/value_set.rs` | Do **not** take `main` whole. Re-apply the [HTS keep-list](#crateshts): lookups stay on `backend.cs_system_id_cache()` (no `SYSTEM_ID_CACHE` / `invalidate_cs_id_cache`) and all 11 `crate::bcp47::` call sites stay. Take Helios hunks such as `expansion_too_costly` onto the fork file. 26 Nov 2026 `5240cca91` took main's blob and dropped both |
 | `crates/rest/**` | Take **`main`**, re-apply [REST touch points](#cratesrest) |
 | `crates/persistence/**` | Take **`main`**, re-apply named ledger + outbox |
@@ -305,7 +320,7 @@ Keep Atrius outbox, heartbeat, and `fhirPathCriteria` evaluation. Take Helios `w
 | `crates/persistence/src/composite/storage.rs` | Take Helios `#1406` (drop feat `conditional_patch` override). Keep `conditional_matches` + `resolve_includes_iterative` |
 | `crates/persistence/src/backends/sqlite/storage.rs` | Take Helios `resource_key` search-index DELETE SQL **and** the `#1197` `tenant_id`/`resource_type` prefix so the delete seeks `idx_search_composite`; keep feat **`tx.execute`**, not Helios `conn.execute`, so the delete and `maybe_enqueue_on_conn` share one transaction. Purge-after-row-delete still uses `resource_id` (Helios does too — the subquery would miss) |
 | `crates/persistence/src/backends/sqlite/bulk_submit.rs` | Keep **both**: feat `ingest_validation_error` **then** Helios `EntryClone` span around `entry.resource.clone()`. Taking only feat leaves `resource` undefined on `create_prepared`. Validation failure returns `(failed, None, None)` (Helios 3-tuple). Do not redeclare `content` after Helios `skip_unchanged` — it is already bound |
-| `.gitattributes` | Keep fork rule: `helios_fhir/** merge=ours` |
+| `.gitattributes` | Take **Helios**. Do not add `helios_fhir/** merge=ours` — that path is not `crates/fhir`, and the rule is not in the tree |
 | `.gitignore` | Keep fork entries (e.g. `/crates/fhir/tests/`, `/data/fhir-packages/`) |
 
 ---
@@ -361,13 +376,9 @@ git branch -m feat-clinical-reasoning-v2 feat-clinical-reasoning
 
 ## `.gitattributes` (fork hygiene on `main`)
 
-On `main` you should keep:
+Take Helios's file. It is line-ending rules for templates, locales, and goldens. There is no `merge=ours` rule.
 
-```gitattributes
-helios_fhir/** merge=ours
-```
-
-Use `merge=ours` only for **generated or fork-owned** paths — not for hand-written integration in `rest/` or `cds-hooks/`. Do not add a `fhir-validation-gen/generated/**` rule; that crate is gone.
+Do not add `helios_fhir/** merge=ours`. The 26 Feb 2026 "protect generated FHIR library" line used a path that does not match `crates/fhir`, and it is not in `main` or `feat-clinical-reasoning` today. Generated models are the flat `r*.rs` files; take those from `main` on conflict. Do not add a `fhir-validation-gen/generated/**` rule; that crate is gone.
 
 ---
 
@@ -417,6 +428,7 @@ Merge order: `main` → cds-stack → clinical-reasoning integration.
 6. **Keeping “dual validators” on the sync keep-list** — there is no second engine; restoring `fhir-validation` undoes the 1 Aug cutover.
 7. **Taking a shared file from `main` whole without re-checking the keep-list** — the merge compiles and `--lib` passes, but fork behaviour disappears silently and only integration tests notice (2 Nov 2026: `batch.rs`; 26 Nov 2026: `sqlite/value_set.rs`, which lost the per-backend system-id cache lookups and the 11 BCP 47 call sites).
 8. **Accepting Git's suggested move of `docs/` into a crate directory** — since Helios `#1654` ignores `/docs/`, rename detection offers to relocate the tracked Atrius docs on every merge (4 Nov 2026: into `crates/persistence/`). Keep them in `docs/` and `git add -f`.
+9. **Re-applying a fork side Helios already replaced** — directory-layout FHIR models, a top-level `Principal.fhir_user` or `#[non_exhaustive]`, the ICD dotted-code `is-a` fast path, hierarchical-expand / closure-rebuild forks, and DELETE-204. Take `main` for those. The 3 Dec 2026 corrections above are the list.
 
 ---
 
@@ -430,6 +442,15 @@ Merge order: `main` → cds-stack → clinical-reasoning integration.
 - [Troubleshooting](./troubleshooting.md) — runtime issues after sync
 
 ---
+
+## Playbook corrections (3 Dec 2026)
+
+Checked against `feat-clinical-reasoning` after the 3 Dec sync (`d0e5ca153`). The live sections above are the rules. This list is what those sections used to say, and no longer do:
+
+- FHIR models are Helios flat `r4.rs` / `r4b.rs` / `r5.rs` / `r6.rs`. The directory layout is retired.
+- `Principal` matches Helios: `Default`, `LaunchContext.fhir_user`. Fork extras that stay are `stub` / `with_fhir_user` / `audit_agent_identity` and `HFS_AUTH_REQUIRE_TENANT_CLAIM` (distinct from `HFS_TENANT_STRICT_VALIDATION`).
+- `helios_fhir/** merge=ours` is not a rule. Do not add it.
+- ICD items 1–4 in `crates/hts/docs/fork-icd-import-expand-subsumes-2026-09-20.md` (fast path, cycle guard, closure rebuild, DELETE-204) stay dropped. `:in` paging stays.
 
 ## Last feat sync
 

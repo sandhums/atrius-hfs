@@ -104,8 +104,8 @@ Paths in `deploy/env/hfs-clinical.env` are relative to the repo root
 
 ## FHIR model regen
 
-This fork emits `crates/fhir/src/r4/` (a directory), not Helios's `r4.rs`.
-Runbook: `docs/fhir-model-regen.md`.
+Generated models are Helios flat files (`crates/fhir/src/r4.rs` and the same
+for r4b, r5, r6). Runbook: `docs/fhir-model-regen.md`.
 
 | Script | Role |
 |--------|------|

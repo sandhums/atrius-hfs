@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compare FHIR model signatures: this fork's directories vs Helios flat files.
+"""Compare FHIR model signatures against Helios flat files.
 
-Helios still emits one file per version (`crates/fhir/src/r4.rs`). This fork
-emits a module directory (`crates/fhir/src/r4/` with `mod.rs`, `primitives/`,
-`complex_types/`, `resources/`). Raw diffs are unreadable (layout + rustdoc +
-buildId). This script compares struct fields, enum variants, and `fhir_*`
-attribute payloads so a sync cannot silently drop a shape change.
+Both sides emit one file per version (`crates/fhir/src/r4.rs` and the same
+for r4b, r5, r6). Raw diffs are unreadable (rustdoc and buildId). This script
+compares struct fields, enum variants, and `fhir_*` attribute payloads so a
+sync cannot silently drop a shape change. A leftover version directory is
+still accepted, so an accidental directory checkout shows up as a mismatch
+rather than a missing file.
 
 Exit 0 when signatures match. Exit 1 on mismatches or if Helios files are
 missing.
@@ -241,6 +242,20 @@ def extract_types(src: str) -> dict[str, dict]:
     return out
 
 
+def load_local(version: str) -> dict[str, dict]:
+    flat = REPO / "crates/fhir/src" / f"{version}.rs"
+    directory = REPO / "crates/fhir/src" / version
+    if flat.is_file() and directory.is_dir():
+        raise FileNotFoundError(
+            f"both {flat.name} and {version}/ exist; delete the directory (E0761)"
+        )
+    if flat.is_file():
+        return extract_types(flat.read_text(encoding="utf-8"))
+    if directory.is_dir():
+        return load_directory(directory)
+    raise FileNotFoundError(f"no local {version} models under crates/fhir/src")
+
+
 def load_directory(version_dir: Path) -> dict[str, dict]:
     merged: dict[str, dict] = {}
     for path in sorted(version_dir.rglob("*.rs")):
@@ -374,13 +389,8 @@ def main() -> int:
 
     failed = False
     for version in versions:
-        ours_dir = REPO / "crates/fhir/src" / version
-        if not ours_dir.is_dir():
-            print(f"{version}: missing fork directory {ours_dir}", file=sys.stderr)
-            failed = True
-            continue
         try:
-            ours = load_directory(ours_dir)
+            ours = load_local(version)
             theirs = load_helios(version, helios_ref, args.helios_root)
         except (FileNotFoundError, ValueError) as e:
             print(f"{version}: {e}", file=sys.stderr)

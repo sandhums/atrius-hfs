@@ -9,7 +9,7 @@ what the Atrius fork added, and where simplification is (and is not) warranted.
 - [`fork-ecl-fts-typeahead-expand.md`](fork-ecl-fts-typeahead-expand.md) — Atrius
   ECL + text filter / typeahead ranking patch
 - [`fork-icd-import-expand-subsumes-2026-09-20.md`](fork-icd-import-expand-subsumes-2026-09-20.md)
-  — items 1–3 adopted upstream (#2114 / #2125); keep DELETE-204 and `:in` paging
+  — items 1–4 adopted upstream (#2114 / #2125 / instance identity); keep `:in` paging
 - [`fork-bcp47-languages.md`](fork-bcp47-languages.md) — enumerated BCP 47
   `$expand` without a CodeSystem; `all-languages` stays unbounded
 - `atrius-clinical-ui/docs/snomed-structured-data-entry-plan.md` — clinical UI

@@ -4,8 +4,9 @@ The `helios-fhir` crate contains auto-generated Rust types for FHIR resources. T
 
 You only need to run this if you are updating the FHIR spec version or changing how models are generated.
 
-This fork writes **directories** (`crates/fhir/src/r4/`, not `r4.rs`). Full
-runbook: [fhir-model-regen.md](../../../docs/fhir-model-regen.md).
+The generator writes one flat file per version (`crates/fhir/src/r4.rs`, and
+the same for r4b, r5, and r6), matching Helios. Full runbook:
+[fhir-model-regen.md](../../../docs/fhir-model-regen.md).
 
 ## Regenerating FHIR Models
 
@@ -16,7 +17,7 @@ cargo build -p helios-fhir-gen --features R4,R4B,R5,R6
 
 # 2. Run the generator from the workspace root
 #    Input:  crates/fhir-gen/resources/{R4,R4B,R5,R6}/
-#    Output: crates/fhir/src/{r4,r4b,r5,r6}/
+#    Output: crates/fhir/src/{r4,r4b,r5,r6}.rs
 ./target/debug/helios-fhir-gen --all
 
 # 3. Format the generated files
@@ -34,7 +35,7 @@ cargo fmt --all
 
 1. The generator reads FHIR StructureDefinition JSON files for each version
 2. It transforms them into Rust struct and enum definitions
-3. Output is a module directory per version (`crates/fhir/src/r4/` with `mod.rs`, `primitives/`, `complex_types/`, `resources/`). Helios still emits a single `r4.rs`; do not take that file on this branch.
+3. Output is one flat file per version (`crates/fhir/src/r4.rs`, and the same for r4b, r5, and r6). Do not check out a `crates/fhir/src/r4/` directory beside it.
 4. Feature flags (`R4`, `R4B`, `R5`, `R6`) gate which versions are compiled
 
 ## The `skip-r6-download` Feature

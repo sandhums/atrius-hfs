@@ -1,18 +1,22 @@
-# Regenerating directory-layout FHIR models
+# Regenerating FHIR models
 
-This fork’s `helios-fhir-gen` writes **module directories**, not Helios’s
-flat files:
+`helios-fhir-gen` writes one flat file per version, the same layout as Helios:
 
-| Helios (`upstream/main`) | This fork |
-|--------------------------|-----------|
-| `crates/fhir/src/r4.rs` | `crates/fhir/src/r4/` (`mod.rs`, `primitives/`, `complex_types/`, `resources/`) |
-| same for `r4b.rs`, `r5.rs`, `r6.rs` | `r4b/`, `r5/`, `r6/` |
+| File |
+|------|
+| `crates/fhir/src/r4.rs` |
+| `crates/fhir/src/r4b.rs` |
+| `crates/fhir/src/r5.rs` |
+| `crates/fhir/src/r6.rs` |
 
-`pub mod r4;` in `crates/fhir/src/lib.rs` is the same on both sides; rustc
-resolves `r4.rs` or `r4/mod.rs`. Nothing Atrius-specific depends on the
-layout. The cost of keeping it is **silent model staleness**: a merge that
-`git rm`s Helios’s `r4.rs` discards every upstream body change. Regen after
-those syncs is the only way the directory tree picks them up.
+`pub mod r4;` in `crates/fhir/src/lib.rs` resolves `r4.rs`. Nothing Atrius-specific
+lives in these files. On a merge, take Helios's flat file. If a `crates/fhir/src/r4/`
+directory is also present, delete it — rustc error E0761 when `r4.rs` and `r4/`
+both exist.
+
+The directory layout (`r4/mod.rs`, `primitives/`, `complex_types/`, `resources/`)
+was retired on 3 Dec 2026. Do not bring it back. `directory_output_helpers.rs`
+is gone; the generator does not call it.
 
 The former `crates/fhir-terminology` / `atrius-fhir-valueset-gen` path is
 retired; sources live on branch `backup/fhir-terminology-and-valueset-gen`.
@@ -20,18 +24,9 @@ HTS plus `helios-fhir-validator` packs are the live terminology path.
 
 ## When to regenerate
 
-After merging `main` / `upstream/main`, if Helios touched any of:
-
-- `crates/fhir/src/r4.rs`
-- `crates/fhir/src/r4b.rs`
-- `crates/fhir/src/r5.rs`
-- `crates/fhir/src/r6.rs`
-
-beyond buildId / rustdoc churn, run this runbook. Also run it after changing
-`crates/fhir-gen/src/` itself.
-
-Do **not** take Helios’s flat `r*.rs` onto this branch (compile error E0761
-next to `r4/`). Keep the directory; regenerate.
+After merging `main` / `upstream/main`, if Helios changed any of the four
+`r*.rs` files beyond buildId / rustdoc churn, take those files from `main`.
+Regenerate only when you change `crates/fhir-gen/src/` itself.
 
 ## Commands (repo root)
 
@@ -40,13 +35,14 @@ next to `r4/`). Keep the directory; regenerate.
 # Do not use --all-features (that turns on skip-r6-download).
 cargo build -p helios-fhir-gen --features R4,R4B,R5,R6
 
-# Paths are hardcoded: input crates/fhir-gen/resources/{VERSION}/,
-# output crates/fhir/src/{r4,r4b,r5,r6}/. Must run from the workspace root.
+# Input: crates/fhir-gen/resources/{VERSION}/
+# Output: crates/fhir/src/{r4,r4b,r5,r6}.rs
+# Must run from the workspace root.
 ./target/debug/helios-fhir-gen --all
 
 cargo fmt --all
 
-# Shape check vs Helios flat files (ignores layout, rustdoc, timestamps).
+# Shape check vs Helios (ignores rustdoc and timestamps).
 ./scripts/diff-fhir-model-signatures.py
 ```
 
@@ -70,13 +66,13 @@ cargo build -p helios-fhir-gen --features R4,R4B,R5,R6,skip-r6-download
 ```
 
 `--compartments-only` refreshes `crates/fhir/src/compartment_expressions/`
-and skips the per-type files.
+and skips the per-version files.
 
 ## What to commit vs discard
 
 **Commit**
 
-- `crates/fhir/src/r4/` `r4b/` `r5/` `r6/` (and `compartment_expressions/` if that ran)
+- `crates/fhir/src/r4.rs` `r4b.rs` `r5.rs` `r6.rs` (and `compartment_expressions/` if that ran)
 - Generator source changes under `crates/fhir-gen/src/` if you made them
 
 **Do not commit** unless you intend a spec-fixture bump
@@ -84,21 +80,17 @@ and skips the per-type files.
 - `crates/fhir-gen/resources/R6/*` (live download during `cargo build -p helios-fhir-gen --features R6`)
 - `crates/fhir/tests/data/{json,xml}/R6/*` (same class of churn)
 
-A leftover `crates/fhir/src/r4.rs` beside `r4/` is deleted by the generator.
-
 ## Confirming upstream shape actually landed
 
 `./scripts/diff-fhir-model-signatures.py` compares struct fields, enum
-variants, and `#[fhir_*]` payloads to `upstream/main`’s flat files (falls
-back to `origin/main`). Exit 0 means the directory tree matches Helios
-shape. Exit 1 prints the type names that drifted — regenerate or inspect
-before merging.
+variants, and `#[fhir_*]` payloads to `upstream/main`'s flat files (falls
+back to `origin/main`). Exit 0 means the flat files match Helios shape.
+Exit 1 prints the type names that drifted.
 
 ```bash
 ./scripts/diff-fhir-model-signatures.py --version r4
 ./scripts/diff-fhir-model-signatures.py --helios-ref origin/main
 ```
 
-Spot-check after a ViewDefinition-class change: base type in
-`crates/fhir/src/r4/resources/view_definition.rs` (and r4b/r5/r6) should
-match Helios’s comment on `ViewDefinition` in `crates/fhir/src/r4.rs`.
+Spot-check after a ViewDefinition-class change: the `ViewDefinition` struct
+in `crates/fhir/src/r4.rs` (and r4b/r5/r6) should match Helios's.

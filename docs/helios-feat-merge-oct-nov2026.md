@@ -21,8 +21,8 @@ each merge.
   `subtype` / `extension`**, bulk export **`GET /export-jobs`**, REST/UI
   **`helios-terminology-client`** (SoF expand, editor flows — not necessarily inside
   `helios-fhirpath` after 0.2.7).
-- FHIR model layout: **`crates/fhir/src/r4/`** and **`crates/fhir/src/r6/`**
-  directory trees — do **not** take Helios flat `r4.rs` / `r6.rs` beside `mod.rs`.
+- FHIR model layout: **retired 3 Dec 2026.** Take Helios flat `r4.rs` / `r4b.rs` /
+  `r5.rs` / `r6.rs`. Do not keep a `crates/fhir/src/r4/` directory beside the flat file.
 
 ---
 

@@ -118,13 +118,13 @@ helios-fhir-gen --all
 
 ### Output Location
 
-Generated code is written to `crates/fhir/src/` as **directories** (this fork),
-not Helios's flat `r4.rs` files. Run from the workspace root.
+Generated code is written to `crates/fhir/src/` as one flat file per version,
+the same layout Helios uses. Run from the workspace root.
 
-- `crates/fhir/src/r4/` — `mod.rs` plus `primitives/`, `complex_types/`, `resources/`
-- `crates/fhir/src/r4b/`
-- `crates/fhir/src/r5/`
-- `crates/fhir/src/r6/`
+- `crates/fhir/src/r4.rs`
+- `crates/fhir/src/r4b.rs`
+- `crates/fhir/src/r5.rs`
+- `crates/fhir/src/r6.rs`
 
 See [docs/fhir-model-regen.md](../../docs/fhir-model-regen.md) for when to
 regenerate, what to commit, and `scripts/diff-fhir-model-signatures.py`.
