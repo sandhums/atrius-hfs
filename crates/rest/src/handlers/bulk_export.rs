@@ -1106,6 +1106,7 @@ fn streamed_reader_body(reader: Pin<Box<dyn AsyncRead + Send>>) -> Body {
 /// because `helios-persistence` gated its audit code behind a cargo feature that
 /// only the `hfs` binary enabled. Two implementations of one event drift; now
 /// there is one.
+#[allow(clippy::too_many_arguments)]
 async fn emit_export_audit<S>(
     state: &AppState<S>,
     tenant: &str,

@@ -1240,7 +1240,6 @@ async fn build_quantity_high(
 }
 
 /// v1 -> v2: Add new columns for enhanced search.
-
 async fn migrate_v54_to_v55(client: &mut deadpool_postgres::Client) -> StorageResult<()> {
     let failed = |what: &str, e: &dyn std::fmt::Display| {
         pg_error(format!("Migration v54->v55 failed ({what}): {e}"))

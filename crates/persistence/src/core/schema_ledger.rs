@@ -86,7 +86,7 @@ pub fn implied_applied_indices(
             } else {
                 let mut set: HashSet<usize> = (0..OUTBOX_STEP_INDEX).collect();
                 for k in (OUTBOX_STEP_INDEX + 1)..n_steps {
-                    if recorded_version >= k as i32 + 1 {
+                    if recorded_version > k as i32 {
                         set.insert(k);
                     }
                 }

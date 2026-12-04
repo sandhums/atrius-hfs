@@ -911,6 +911,7 @@ pub struct ExportJobListRow {
 
 impl ExportJobListRow {
     /// Builds a list row from stored columns.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_stored(
         job_id: ExportJobId,
         status: ExportStatus,

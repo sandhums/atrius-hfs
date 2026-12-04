@@ -167,7 +167,7 @@ impl AnalyticsState {
         );
         let parameters = merge_parameters(
             body.parameters,
-            period_parameters(&engine, &period_start, &period_end),
+            period_parameters(engine, &period_start, &period_end),
         );
 
         let request = EvaluateMeasureRequest {
@@ -288,7 +288,7 @@ impl AnalyticsState {
         );
         let parameters = merge_parameters(
             body.parameters,
-            period_parameters(&engine, &period_start, &period_end),
+            period_parameters(engine, &period_start, &period_end),
         );
 
         let concurrency = engine.cohort_concurrency.max(1);

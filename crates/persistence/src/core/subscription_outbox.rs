@@ -118,6 +118,7 @@ pub struct SubscriptionOutboxEntry {
 
 impl SubscriptionOutboxEntry {
     /// Builds a new pending entry from a resource write.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tenant_id: TenantId,
         fhir_version: FhirVersion,

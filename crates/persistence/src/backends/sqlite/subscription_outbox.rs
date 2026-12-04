@@ -111,6 +111,7 @@ impl SqliteSubscriptionOutbox {
     }
 
     /// Write an outbox row when subscriptions are enabled (same-TX helper).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn maybe_enqueue_on_conn(
         conn: &rusqlite::Connection,
         tenant_id: &TenantId,

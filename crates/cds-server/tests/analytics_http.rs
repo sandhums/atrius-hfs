@@ -245,12 +245,11 @@ async fn cohort_keeps_true_members_and_puts_group() {
     assert_eq!(v["memberCount"], 2);
     assert_eq!(v["group"]["resourceType"], "Group");
     assert_eq!(v["group"]["actual"], true);
-    assert_eq!(
+    assert!(
         v["exportHints"]["group"]
             .as_str()
             .unwrap()
             .starts_with("Group/"),
-        true
     );
 }
 

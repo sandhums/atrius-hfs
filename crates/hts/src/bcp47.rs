@@ -112,11 +112,7 @@ pub fn inline_unbounded_language_url(vs: &serde_json::Value) -> Option<String> {
         .get("compose")
         .and_then(|c| c.get("include"))
         .and_then(|i| i.as_array())?;
-    if includes.is_empty()
-        || !includes
-            .iter()
-            .all(|inc| compose_include_is_unbounded_bcp47(inc))
-    {
+    if includes.is_empty() || !includes.iter().all(compose_include_is_unbounded_bcp47) {
         return None;
     }
     let base = vs

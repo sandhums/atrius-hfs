@@ -3716,6 +3716,7 @@ async fn build_bulk_submit(
     feature = "mongodb",
     feature = "s3"
 ))]
+#[allow(clippy::too_many_arguments)]
 fn spawn_submit_workers(
     jobs: Arc<dyn BulkSubmitJobStore>,
     fetcher: Arc<dyn SubmitInputFetcher>,

@@ -1110,7 +1110,7 @@ impl S3Backend {
                         )
                         .await
                     {
-                        return Ok(failed);
+                        return Ok((failed, None, None));
                     }
                     let updated = self.update(tenant, &current, content).await?;
 
@@ -1144,7 +1144,7 @@ impl S3Backend {
                         )
                         .await
                     {
-                        return Ok(failed);
+                        return Ok((failed, None, None));
                     }
                     let created = self
                         .create(
@@ -1185,7 +1185,7 @@ impl S3Backend {
                 )
                 .await
             {
-                return Ok(failed);
+                return Ok((failed, None, None));
             }
             let created = self
                 .create(

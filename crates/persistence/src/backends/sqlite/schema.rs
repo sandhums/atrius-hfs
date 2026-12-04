@@ -56,7 +56,9 @@ pub use crate::core::schema_ledger::SCHEMA_FLAVOUR;
 /// maps through `history_updated_index` (index 39, `#2107`) and still runs
 /// terminology and `dead_at`. Helios v41 maps through `sof_terminology_tables`
 /// (index 40, `#1824`) and still runs Helios v42–v46 search-index steps and `dead_at`.
-const SQLITE_STEPS: &[(&str, fn(&Connection) -> StorageResult<()>)] = &[
+type SqliteStep = fn(&Connection) -> StorageResult<()>;
+
+const SQLITE_STEPS: &[(&str, SqliteStep)] = &[
     ("search_index_enhanced_columns", migrate_v1_to_v2),
     ("resource_fts", migrate_v2_to_v3),
     ("token_display_identifier_type", migrate_v3_to_v4),
@@ -5702,7 +5704,7 @@ mod tests {
 
     /// Replay migrations against an already current database, including a
     /// retry after the schema transaction committed before its version stamp.
-
+    ///
     /// Migrations must be re-runnable: a database already carrying the latest
     /// columns can be replayed from any earlier recorded version (tests do this,
     /// and so does a build that stamped a version before finishing its work).

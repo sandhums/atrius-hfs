@@ -145,6 +145,7 @@ fn unwrap_inputs(body: Option<Value>, query: &ValidateQuery) -> Result<ValidateI
 }
 
 /// Shared tail: run validation and shape the 200 OperationOutcome response.
+#[allow(clippy::too_many_arguments)]
 async fn respond<S>(
     state: &AppState<S>,
     fhir_version: helios_fhir::FhirVersion,

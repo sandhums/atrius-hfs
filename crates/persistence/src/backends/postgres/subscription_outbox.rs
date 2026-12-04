@@ -88,6 +88,7 @@ impl PostgresSubscriptionOutbox {
     }
 
     /// Write an outbox row when subscriptions are enabled (same-TX helper).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn maybe_enqueue_on_client<C>(
         client: &C,
         tenant_id: &TenantId,
