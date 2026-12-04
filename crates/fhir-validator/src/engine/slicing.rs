@@ -27,7 +27,8 @@
 //! `exists` (presence/absence of each `{path, exists}` entry, with
 //! `{extension: url}` path steps and choice-key prefixes), `extension`
 //! (a `{url, pattern | extension}` chain matched against extension arrays
-//! by containment), and `all` (AND of nested matchers). `resolve-ref` follows
+//! by containment), `position` (the item's index in the array lies in a
+//! half-open `{from, to}` range), and `all` (AND of nested matchers). `resolve-ref` follows
 //! a Reference against the instance (`contained`, Bundle `entry.resource`)
 //! plus any prefetched `resolution_resources`. The engine does not hit storage.
 //! A slice with no `match` matches nothing unless the slice schema itself
@@ -75,7 +76,7 @@ pub(super) fn validate_slices(
                 if name == DEFAULT_SLICE {
                     continue;
                 }
-                if slice_matches_with_reslice(ctx, &slicing, slice, item) {
+                if slice_matches_with_reslice(ctx, &slicing, slice, item, index) {
                     *counters.get_mut(name).expect("counter exists") += 1;
                     item_matches[index].push(name.clone());
                 }
@@ -189,9 +190,13 @@ pub(super) fn validate_slices(
 
         for (name, slice) in &mark.slicing.slices {
             let found = mark.counters[name];
+            // A slice whose ValueSet nothing here can expand counted only
+            // literal matches, so a short count proves nothing: `min` is not
+            // enforced (`max` is: every counted match was real).
             if let Some(min) = slice.min
                 && min > 0
                 && found < min
+                && !slice_needs_unexpandable_value_set(ctx, &mark.slicing, slice)
             {
                 ctx.error(
                     ErrorKind::SliceCardinality,
@@ -224,17 +229,18 @@ fn slice_matches_with_reslice(
     slicing: &Slicing,
     slice: &Slice,
     item: &Value,
+    index: usize,
 ) -> bool {
     if let Some(parent) = &slice.reslice {
         let Some(parent_slice) = slicing.slices.get(parent) else {
             return false;
         };
-        if !slice_matches_ctx(ctx, parent_slice, item) {
+        if !slice_matches_ctx(ctx, parent_slice, item, index) {
             return false;
         }
         // Child may add its own matcher on top of the parent.
         if slice.match_.is_some() {
-            return slice_matches_ctx(ctx, slice, item);
+            return slice_matches_ctx(ctx, slice, item, index);
         }
         return true;
     }
@@ -242,17 +248,74 @@ fn slice_matches_with_reslice(
         // No inheritance from a same-named slice on a parent schema.
         return false;
     }
-    slice_matches_ctx(ctx, slice, item)
+    slice_matches_ctx(ctx, slice, item, index)
+}
+
+/// Does matching this slice depend on a ValueSet canonical that the walk's
+/// terminology cannot expand? Follows `all` and the reslice parent, since a
+/// child only matches when its parent does. With no terminology at all, every
+/// canonical is unexpandable.
+fn slice_needs_unexpandable_value_set(ctx: &WalkCtx<'_>, slicing: &Slicing, slice: &Slice) -> bool {
+    let mut current = slice;
+    // A reslice chain cannot be longer than the slice map; the bound also
+    // stops a cyclic `reslice`.
+    for _ in 0..=slicing.slices.len() {
+        if current
+            .match_
+            .as_ref()
+            .is_some_and(|m| match_needs_unexpandable_value_set(ctx, m))
+        {
+            return true;
+        }
+        match current
+            .reslice
+            .as_ref()
+            .and_then(|parent| slicing.slices.get(parent))
+        {
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn match_needs_unexpandable_value_set(ctx: &WalkCtx<'_>, match_: &Match) -> bool {
+    let Some(value) = match_.value.as_ref() else {
+        return false;
+    };
+    match match_.type_.as_deref() {
+        Some("binding") => canonical_leaves(value)
+            .any(|vs| !ctx.terminology.as_deref().is_some_and(|tx| tx.expands(vs))),
+        Some("all") => value.as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                serde_json::from_value::<Match>(part.clone())
+                    .is_ok_and(|nested| match_needs_unexpandable_value_set(ctx, &nested))
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// The ValueSet canonicals in a `binding` payload: a string, an array of
+/// strings, or (under a discriminator path) either nested in objects.
+fn canonical_leaves(value: &Value) -> Box<dyn Iterator<Item = &str> + '_> {
+    match value {
+        Value::String(s) if is_canonical(s) => Box::new(std::iter::once(s.as_str())),
+        Value::Array(items) => Box::new(items.iter().flat_map(canonical_leaves)),
+        Value::Object(map) => Box::new(map.values().flat_map(canonical_leaves)),
+        _ => Box::new(std::iter::empty()),
+    }
 }
 
 /// Editor and tests: match without a walk context (no profile-schema lookup,
-/// no `resolve-ref`).
+/// no `resolve-ref`) and without an array index, so a `position` matcher
+/// matches nothing.
 pub(crate) fn slice_matches(slice: &Slice, item: &Value) -> bool {
-    slice_matches_opt(None, slice, item)
+    slice_matches_opt(None, slice, item, None)
 }
 
-fn slice_matches_ctx(ctx: &WalkCtx<'_>, slice: &Slice, item: &Value) -> bool {
-    slice_matches_opt(Some(ctx), slice, item)
+fn slice_matches_ctx(ctx: &WalkCtx<'_>, slice: &Slice, item: &Value, index: usize) -> bool {
+    slice_matches_opt(Some(ctx), slice, item, Some(index))
 }
 
 /// Does an item belong to a slice?
@@ -260,8 +323,14 @@ fn slice_matches_ctx(ctx: &WalkCtx<'_>, slice: &Slice, item: &Value) -> bool {
 /// A missing `match` (constraining slice) matches nothing unless the slice
 /// schema carries `pattern`/`fixed`. A `match` with no `value` matches
 /// everything (lodash `_.isMatch` semantics for an empty source). `type_`
-/// defaults to `pattern` when absent.
-fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> bool {
+/// defaults to `pattern` when absent. `index` is the item's place in the
+/// sliced array, for `position`.
+fn slice_matches_opt(
+    ctx: Option<&WalkCtx<'_>>,
+    slice: &Slice,
+    item: &Value,
+    index: Option<usize>,
+) -> bool {
     if let Some(match_) = &slice.match_ {
         let resolve_ref = match_.resolve_ref == Some(true);
         let Some(value) = match_.value.as_ref() else {
@@ -277,7 +346,8 @@ fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> 
             "binding" => typed_match(ctx, item, value, resolve_ref, binding_leaf),
             "exists" => exists_matches(item, value),
             "extension" => extension_matches(item, value),
-            "all" => all_matches(ctx, value, item),
+            "position" => position_matches(value, index),
+            "all" => all_matches(ctx, value, item, index),
             _ => false,
         };
     }
@@ -304,7 +374,12 @@ fn binding_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str) -> bool
     binding_matches(ctx, item, expected)
 }
 
-fn all_matches(ctx: Option<&WalkCtx<'_>>, spec: &Value, item: &Value) -> bool {
+fn all_matches(
+    ctx: Option<&WalkCtx<'_>>,
+    spec: &Value,
+    item: &Value,
+    index: Option<usize>,
+) -> bool {
     let Some(parts) = spec.as_array() else {
         return false;
     };
@@ -327,8 +402,24 @@ fn all_matches(ctx: Option<&WalkCtx<'_>>, spec: &Value, item: &Value) -> bool {
                 schema: None,
             },
             item,
+            index,
         )
     })
+}
+
+/// `position` matcher: the item's index lies in `{from, to}`, a half-open
+/// range (`to` absent: no upper end). The converter derives the range from the
+/// slice's place in declaration order and the `min = max` of the slices before
+/// it. Without an index (editor, no walk) nothing matches.
+fn position_matches(spec: &Value, index: Option<usize>) -> bool {
+    let Some(index) = index.map(|i| i as u64) else {
+        return false;
+    };
+    let Some(from) = spec.get("from").and_then(Value::as_u64) else {
+        return false;
+    };
+    let to = spec.get("to").and_then(Value::as_u64);
+    index >= from && to.is_none_or(|to| index < to)
 }
 
 /// Walk a converter-nested expected value (`{resource: "Patient"}`) or a
@@ -357,6 +448,18 @@ fn typed_match(
             leaf(ctx, item, want)
         }
         Value::Object(map) => map.iter().all(|(key, nested)| {
+            // `extension('url')`: the converter's spelling of an extension
+            // step. Any extension with that url satisfying the rest will do.
+            if let Some(url) = extension_step(key) {
+                return item
+                    .get("extension")
+                    .and_then(Value::as_array)
+                    .is_some_and(|exts| {
+                        exts.iter()
+                            .filter(|e| e.get("url").and_then(Value::as_str) == Some(url))
+                            .any(|e| typed_match(ctx, e, nested, resolve_ref, leaf))
+                    });
+            }
             let Some(child) = focus_child(item, key) else {
                 return false;
             };
@@ -373,6 +476,12 @@ fn typed_match(
         }),
         _ => false,
     }
+}
+
+/// `extension('http://x')` → `Some("http://x")`. No element is named like
+/// this, so it cannot collide with a plain key.
+fn extension_step(key: &str) -> Option<&str> {
+    key.strip_prefix("extension('")?.strip_suffix("')")
 }
 
 fn focus_child<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {
@@ -720,6 +829,45 @@ mod slice_match_tests {
     }
 
     #[test]
+    fn a_position_matcher_reads_the_half_open_index_range() {
+        let s = slice(json!({
+            "match": { "type": "position", "value": { "from": 1, "to": 3 } }
+        }));
+        let at = |index| slice_matches_opt(None, &s, &json!({}), Some(index));
+        assert!(!at(0) && at(1) && at(2) && !at(3));
+        // No index (the editor): nothing matches.
+        assert!(!slice_matches(&s, &json!({})));
+
+        let open = slice(json!({ "match": { "type": "position", "value": { "from": 2 } } }));
+        assert!(!slice_matches_opt(None, &open, &json!({}), Some(1)));
+        assert!(slice_matches_opt(None, &open, &json!({}), Some(99)));
+    }
+
+    #[test]
+    fn a_typed_matcher_selects_extensions_by_url() {
+        let s = slice(json!({
+            "match": { "type": "type", "value": { "extension('http://x/e')": {
+                "valueString": "string"
+            } } }
+        }));
+        let item = |ext: serde_json::Value| json!({ "extension": [ext] });
+        assert!(slice_matches(
+            &s,
+            &item(json!({ "url": "http://x/e", "valueString": "a" }))
+        ));
+        assert!(!slice_matches(
+            &s,
+            &item(json!({ "url": "http://x/f", "valueString": "a" }))
+        ));
+        assert!(!slice_matches(
+            &s,
+            &item(json!({ "url": "http://x/e", "valueBoolean": true }))
+        ));
+        // Not read as the item's own `valueString`.
+        assert!(!slice_matches(&s, &json!({ "valueString": "a" })));
+    }
+
+    #[test]
     fn exists_matcher_requires_the_nominated_path() {
         let s = slice(json!({
             "match": { "type": "exists", "value": [{ "path": ["value"], "exists": true }] }
@@ -893,24 +1041,162 @@ mod slice_match_tests {
         });
         let without = validator.validate_sync(&resource, &ValidationOptions::default());
         assert!(
-            without
-                .errors
-                .iter()
-                .any(|e| e.kind == ErrorKind::SliceCardinality),
-            "no expansion → slice inactive: {:?}",
+            without.errors.is_empty(),
+            "no expansion → the slice cannot be judged, min is not enforced: {:?}",
             without.errors
         );
-        let with = validator.validate_sync(
-            &resource,
-            &ValidationOptions {
-                slice_binding_version: Some(FhirVersion::R4),
-                ..Default::default()
-            },
-        );
+        let core = ValidationOptions {
+            slice_binding_version: Some(FhirVersion::R4),
+            ..Default::default()
+        };
+        let with = validator.validate_sync(&resource, &core);
         assert!(
             with.errors.is_empty(),
             "core terminology must match laboratory: {:?}",
             with.errors
+        );
+        // The ValueSet is expandable, so a code outside it is a real miss.
+        let survey = json!({
+            "resourceType": "Obs",
+            "category": [{
+                "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                "code": "not-a-category"
+            }]
+        });
+        let outside = validator.validate_sync(&survey, &core);
+        assert!(
+            outside
+                .errors
+                .iter()
+                .any(|e| e.kind == ErrorKind::SliceCardinality),
+            "an expandable ValueSet still enforces min: {:?}",
+            outside.errors
+        );
+    }
+
+    /// An `Obs.category` schema with one slice named `s`.
+    fn binding_min_validator(slice: serde_json::Value) -> crate::engine::Validator {
+        slices_validator(json!({ "s": slice }))
+    }
+
+    /// An `Obs.category` schema with the given `slices` object.
+    fn slices_validator(slices: serde_json::Value) -> crate::engine::Validator {
+        use crate::resolver::SchemaRegistry;
+        use crate::schema::FhirSchema;
+
+        let primitive = json!({ "kind": "primitive-type" });
+        let schema: FhirSchema = serde_json::from_value(json!({
+            "elements": {
+                "resourceType": { "type": "string" },
+                "category": {
+                    "array": true,
+                    "elements": {
+                        "system": { "type": "uri" },
+                        "code": { "type": "code" }
+                    },
+                    "slicing": { "slices": slices }
+                }
+            }
+        }))
+        .unwrap();
+        let mut registry = SchemaRegistry::new();
+        registry.insert_named("Obs", schema);
+        registry.insert_named("string", serde_json::from_value(primitive.clone()).unwrap());
+        registry.insert_named("uri", serde_json::from_value(primitive.clone()).unwrap());
+        registry.insert_named("code", serde_json::from_value(primitive).unwrap());
+        crate::engine::Validator::new(std::sync::Arc::new(registry))
+    }
+
+    fn slice_cardinality_errors(
+        validator: &crate::engine::Validator,
+        resource: &serde_json::Value,
+        opts: &crate::engine::ValidationOptions,
+    ) -> usize {
+        validator
+            .validate_sync(resource, opts)
+            .errors
+            .iter()
+            .filter(|e| e.kind == crate::engine::ErrorKind::SliceCardinality)
+            .count()
+    }
+
+    #[test]
+    fn min_is_not_enforced_when_a_value_set_cannot_be_expanded() {
+        use crate::engine::ValidationOptions;
+        use helios_fhir::FhirVersion;
+
+        let resource = json!({
+            "resourceType": "Obs",
+            "category": [{ "system": "http://example/cs", "code": "x" }]
+        });
+        let core = ValidationOptions {
+            slice_binding_version: Some(FhirVersion::R4),
+            ..Default::default()
+        };
+
+        // Not in core, not in any package: nothing can say who belongs.
+        let unknown = binding_min_validator(json!({
+            "match": { "type": "binding", "value": "http://example/vs-nobody-loaded" },
+            "min": 1
+        }));
+        assert_eq!(slice_cardinality_errors(&unknown, &resource, &core), 0);
+
+        // Nested in `all`: the unexpandable leaf still taints the slice.
+        let in_all = binding_min_validator(json!({
+            "match": { "type": "all", "value": [
+                { "type": "type", "value": "Coding" },
+                { "type": "binding", "value": "http://example/vs-nobody-loaded" }
+            ] },
+            "min": 1
+        }));
+        assert_eq!(slice_cardinality_errors(&in_all, &resource, &core), 0);
+
+        // Any-of: one unexpandable candidate is enough.
+        let any_of = binding_min_validator(json!({
+            "match": { "type": "binding", "value": [
+                "http://hl7.org/fhir/ValueSet/observation-category",
+                "http://example/vs-nobody-loaded"
+            ] },
+            "min": 1
+        }));
+        assert_eq!(slice_cardinality_errors(&any_of, &resource, &core), 0);
+
+        // A reslice child inherits its parent's unexpandable ValueSet.
+        let reslice = slices_validator(json!({
+            "p": { "match": { "type": "binding", "value": "http://example/vs-nobody-loaded" } },
+            "p/c": { "reslice": "p", "match": { "type": "pattern", "value": { "code": "x" } }, "min": 1 }
+        }));
+        let miss = json!({
+            "resourceType": "Obs",
+            "category": [{ "system": "http://example/cs", "code": "other" }]
+        });
+        assert_eq!(slice_cardinality_errors(&reslice, &miss, &core), 0);
+
+        // A matcher that is not a binding is unaffected: still enforced.
+        let pattern = binding_min_validator(json!({
+            "match": { "type": "pattern", "value": { "code": "y" } },
+            "min": 1
+        }));
+        assert_eq!(slice_cardinality_errors(&pattern, &resource, &core), 1);
+    }
+
+    #[test]
+    fn a_literal_value_set_url_still_satisfies_an_unexpandable_slice() {
+        use crate::engine::ValidationOptions;
+
+        // The slice is unjudgeable for min, but `max` counts real matches.
+        let v = binding_min_validator(json!({
+            "match": { "type": "binding", "value": "http://example/vs-nobody-loaded" },
+            "max": 0
+        }));
+        let resource = json!({
+            "resourceType": "Obs",
+            "category": [{ "system": "http://example/vs-nobody-loaded", "code": "x" }]
+        });
+        assert_eq!(
+            slice_cardinality_errors(&v, &resource, &ValidationOptions::default()),
+            1,
+            "max still counts the literal match"
         );
     }
 

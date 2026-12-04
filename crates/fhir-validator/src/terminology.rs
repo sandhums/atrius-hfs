@@ -123,13 +123,7 @@ impl CoreTerminology {
     /// code under any system in the set (a bare `code` whose system is implied
     /// by the binding).
     fn contains(&self, value_set: &str, system: Option<&str>, code: &str) -> Option<bool> {
-        // A value set pinned to another release is embedded under its pinned
-        // URL when a schema in this pack binds it; otherwise it is not judged.
-        let set = match self.sets.get(value_set) {
-            Some(set) => set,
-            None if self.is_other_release(value_set) => return None,
-            None => self.sets.get(strip_version(value_set))?,
-        };
+        let set = self.lookup(value_set)?;
         let Some(systems) = set.get(code) else {
             return Some(false);
         };
@@ -137,6 +131,24 @@ impl CoreTerminology {
             Some(sys) => Some(systems.iter().any(|s| s == sys)),
             None => Some(true),
         }
+    }
+
+    /// The expansion for `value_set`. A value set pinned to another release is
+    /// embedded under its pinned URL when a schema in this pack binds it;
+    /// otherwise it is not judged.
+    fn lookup(&self, value_set: &str) -> Option<&ValueSetCodes> {
+        match self.sets.get(value_set) {
+            Some(set) => Some(set),
+            None if self.is_other_release(value_set) => None,
+            None => self.sets.get(strip_version(value_set)),
+        }
+    }
+
+    /// Whether this pack can expand `value_set` at all. `member` answering
+    /// `None` is ambiguous (unknown set, or a value it cannot judge); this is
+    /// the unknown-set half.
+    pub fn knows(&self, value_set: &str) -> bool {
+        self.lookup(value_set).is_some()
     }
 
     /// Whether `value_set` is a core value set pinned to a FHIR release other

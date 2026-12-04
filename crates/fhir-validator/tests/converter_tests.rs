@@ -1031,7 +1031,8 @@ fn observation_error_kinds_with(
                         "array": true,
                         "elements": {
                             "url": { "type": "code" },
-                            "valueString": { "type": "string" }
+                            "valueString": { "type": "string" },
+                            "valueBoolean": { "type": "boolean" }
                         }
                     }
                 }
@@ -1065,6 +1066,19 @@ fn observation_error_kinds_with(
     );
     registry.insert_named("code", named(json!({ "kind": "primitive-type" })));
     registry.insert_named("string", named(json!({ "kind": "primitive-type" })));
+    registry.insert_named("boolean", named(json!({ "kind": "primitive-type" })));
+    // The extension profile `component_sliced_through_extension` names, on
+    // top of the base `Extension` type it constrains.
+    let extension = named(json!({
+        "kind": "complex-type", "type": "Extension",
+        "elements": {
+            "url": { "type": "code" },
+            "valueString": { "type": "string" },
+            "valueBoolean": { "type": "boolean" }
+        }
+    }));
+    registry.insert_named("Extension", extension.clone());
+    registry.insert_named("http://x/e", extension);
     registry.insert_named(OBS_PROFILE_URL, profile);
 
     let opts = ValidationOptions {
@@ -1250,16 +1264,16 @@ fn component_sliced_through_extension(kind: &str, value_ed: Value) -> Value {
 }
 
 #[test]
-fn typed_discriminators_through_an_extension_are_not_translated() {
-    // The typed matchers walk plain keys and cannot select an extension by url.
-    // They used to drop that step, turning `extension('u').value` into `value`
-    // on the component itself.
+fn typed_discriminators_through_an_extension_compile_to_an_extension_step() {
+    // The step stays in the matcher as the key `extension('url')`; dropping it
+    // would turn `extension('u').value` into `value` on the component itself.
     let cases = [
         (
             "type",
             json!({ "id": "Observation.component:a.extension:e.value[x]",
                     "path": "Observation.component.extension.value[x]",
                     "type": [{ "code": "string" }] }),
+            json!({ "extension('http://x/e')": { "valueString": "string" } }),
         ),
         (
             "profile",
@@ -1267,64 +1281,91 @@ fn typed_discriminators_through_an_extension_are_not_translated() {
                     "path": "Observation.component.extension.value[x]",
                     "type": [{ "code": "Reference",
                                "targetProfile": ["http://x/StructureDefinition/target"] }] }),
-        ),
-        (
-            // No constant, required binding: a binding matcher, which
-            // cannot select the extension either.
-            "value",
-            json!({ "id": "Observation.component:a.extension:e.value[x]",
-                    "path": "Observation.component.extension.value[x]",
-                    "type": [{ "code": "CodeableConcept" }],
-                    "binding": { "strength": "required", "valueSet": "http://x/ValueSet/vs" } }),
+            json!({ "extension('http://x/e')": {
+                "valueReference": "http://x/StructureDefinition/target" } }),
         ),
     ];
-    for (kind, value_ed) in cases {
+    for (kind, value_ed, expected) in cases {
         let sd = component_sliced_through_extension(kind, value_ed);
         let (slices, warnings) = component_slices(&sd);
-        assert!(slices["a"].get("match").is_none(), "{kind}: {slices}");
-        assert!(slices["a"].get("min").is_none(), "{kind}: {slices}");
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("'a'") && w.contains(&format!("{kind}@extension("))),
-            "{kind}: untranslatable slice is reported: {warnings:?}"
+        assert_eq!(
+            slices["a"]["match"]["type"],
+            json!(kind),
+            "{kind}: {slices}"
         );
+        assert_eq!(slices["a"]["match"]["value"], expected, "{kind}: {slices}");
+        assert_eq!(slices["a"]["min"], 1, "{kind}: {slices}");
+        assert!(warnings.is_empty(), "{kind}: {warnings:?}");
     }
 }
 
 #[test]
-fn a_typed_discriminator_through_an_extension_does_not_misjudge_components() {
+fn a_binding_discriminator_through_an_extension_stays_dormant() {
+    // No constant and a required binding is a `binding` matcher, which is not
+    // translated through an extension step. Follow-up, not done.
+    let sd = component_sliced_through_extension(
+        "value",
+        json!({ "id": "Observation.component:a.extension:e.value[x]",
+                "path": "Observation.component.extension.value[x]",
+                "type": [{ "code": "CodeableConcept" }],
+                "binding": { "strength": "required", "valueSet": "http://x/ValueSet/vs" } }),
+    );
+    let (slices, warnings) = component_slices(&sd);
+    assert!(slices["a"].get("match").is_none(), "{slices}");
+    assert!(slices["a"].get("min").is_none(), "{slices}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("'a'") && w.contains("value@extension(")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_typed_discriminator_through_an_extension_judges_the_extension_value() {
     let sd = component_sliced_through_extension(
         "type",
         json!({ "id": "Observation.component:a.extension:e.value[x]",
                 "path": "Observation.component.extension.value[x]",
                 "type": [{ "code": "string" }] }),
     );
-    // The component the profile describes: its extension carries the string.
-    // Matching on the component's own `valueString` instead left slice `a`
-    // empty, so this valid resource failed the slice's minimum.
-    let in_extension = json!({
-        "resourceType": "Observation",
-        "component": [{
-            "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] },
-            "extension": [{ "url": "http://x/e", "valueString": "hi" }]
-        }]
-    });
+    let component = |extra: Value| {
+        let mut c = json!({
+            "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] }
+        });
+        c.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({ "resourceType": "Observation", "component": [c] })
+    };
+    // The extension with that url carries a string.
     assert_eq!(
-        observation_error_kinds(&sd, &in_extension),
+        observation_error_kinds(
+            &sd,
+            &component(json!({ "extension": [{ "url": "http://x/e", "valueString": "hi" }] }))
+        ),
         Vec::<String>::new()
     );
-    // And a component whose own value is a string is not that component.
-    let own_value = json!({
-        "resourceType": "Observation",
-        "component": [{
-            "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] },
-            "valueString": "hi"
-        }]
-    });
+    // A component whose own value is a string is not that component: matching
+    // the component's own `valueString` was the old, wrong reading.
     assert_eq!(
-        observation_error_kinds(&sd, &own_value),
-        Vec::<String>::new()
+        observation_error_kinds(&sd, &component(json!({ "valueString": "hi" }))),
+        vec!["slice-cardinality".to_string()]
+    );
+    // An extension with another url does not count, nor does another type.
+    assert_eq!(
+        observation_error_kinds(
+            &sd,
+            &component(json!({ "extension": [{ "url": "http://x/other", "valueString": "hi" }] }))
+        ),
+        vec!["slice-cardinality".to_string()]
+    );
+    assert_eq!(
+        observation_error_kinds(
+            &sd,
+            &component(json!({ "extension": [{ "url": "http://x/e", "valueBoolean": true }] }))
+        ),
+        vec!["slice-cardinality".to_string()]
     );
 }
 
@@ -1673,18 +1714,134 @@ fn a_binding_weaker_than_required_does_not_discriminate() {
 
 #[test]
 fn a_discriminator_type_the_converter_does_not_know_stays_dormant() {
-    // `position` (R5/R6) is real FHIR but not translated; the other is not a
-    // FHIR type at all. Both take the same path: no matcher, no `min`, a warning.
-    for kind in ["position", "no-such-discriminator-type"] {
-        let (slices, warnings) =
-            category_slices(&category_sliced(kind, required_category_binding()));
-        assert!(slices["lab"].get("match").is_none(), "{kind}: {slices}");
-        assert!(slices["lab"].get("min").is_none(), "{kind}: {slices}");
-        assert!(
-            warnings.iter().any(|w| w.contains("'lab'")),
-            "{kind}: {warnings:?}"
-        );
+    // Not a FHIR discriminator type at all: no matcher, no `min`, a warning.
+    let kind = "no-such-discriminator-type";
+    let (slices, warnings) = category_slices(&category_sliced(kind, required_category_binding()));
+    assert!(slices["lab"].get("match").is_none(), "{kind}: {slices}");
+    assert!(slices["lab"].get("min").is_none(), "{kind}: {slices}");
+    assert!(
+        warnings.iter().any(|w| w.contains("'lab'")),
+        "{kind}: {warnings:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `position` discriminators (R5/R6): slices told apart by their index.
+//
+// FHIR: "only possible if all but the last slice have min=max cardinality, and
+// the (optional) last slice contains other undifferentiated elements".
+// ---------------------------------------------------------------------------
+
+/// `category` sliced by `position` at `path`, one slice per `(name, min, max)`
+/// in order (`max` `"*"` for open).
+fn category_sliced_by_position(path: &str, slices: &[(&str, u64, &str)]) -> Value {
+    let mut elements = vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({
+            "id": "Observation.category", "path": "Observation.category",
+            "slicing": { "discriminator": [{ "type": "position", "path": path }],
+                         "rules": "open" }
+        }),
+    ];
+    for (name, min, max) in slices {
+        elements.push(json!({
+            "id": format!("Observation.category:{name}"), "path": "Observation.category",
+            "sliceName": name, "min": min, "max": max, "type": [{ "code": "CodeableConcept" }]
+        }));
     }
+    observation_profile(elements)
+}
+
+fn categories(count: usize) -> Value {
+    let category = json!({ "coding": [{ "system": "http://x", "code": "c" }] });
+    json!({ "resourceType": "Observation", "category": vec![category; count] })
+}
+
+#[test]
+fn a_position_discriminator_compiles_to_index_ranges() {
+    let sd = category_sliced_by_position("$this", &[("a", 1, "1"), ("b", 2, "2"), ("c", 0, "*")]);
+    let (slices, warnings) = category_slices(&sd);
+    assert_eq!(
+        slices["a"]["match"],
+        json!({ "type": "position", "value": { "from": 0, "to": 1 } })
+    );
+    assert_eq!(
+        slices["b"]["match"],
+        json!({ "type": "position", "value": { "from": 1, "to": 3 } })
+    );
+    // The last slice takes everything after.
+    assert_eq!(
+        slices["c"]["match"],
+        json!({ "type": "position", "value": { "from": 3 } })
+    );
+    assert_eq!(slices["a"]["min"], json!(1));
+    assert_eq!(slices["b"]["min"], json!(2));
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn a_position_slice_enforces_min_by_index() {
+    let sd = category_sliced_by_position("$this", &[("a", 1, "1"), ("b", 2, "2"), ("c", 0, "*")]);
+    // a, b, b, c, c.
+    assert_eq!(
+        observation_error_kinds(&sd, &categories(5)),
+        Vec::<String>::new()
+    );
+    // Only a and one b: b is one short.
+    assert_eq!(
+        observation_error_kinds(&sd, &categories(2)),
+        vec!["slice-cardinality".to_string()]
+    );
+    // Just a: b is two short.
+    assert_eq!(
+        observation_error_kinds(&sd, &categories(1)),
+        vec!["slice-cardinality".to_string()]
+    );
+}
+
+#[test]
+fn a_last_position_slice_with_min_equal_to_max_is_bounded() {
+    let sd = category_sliced_by_position("$this", &[("a", 1, "1"), ("b", 1, "1")]);
+    let (slices, _) = category_slices(&sd);
+    assert_eq!(
+        slices["b"]["match"],
+        json!({ "type": "position", "value": { "from": 1, "to": 2 } })
+    );
+    assert_eq!(
+        observation_error_kinds(&sd, &categories(2)),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_position_discriminator_without_min_equal_max_stays_dormant() {
+    // `a` is not fixed-size, so where `b` starts is unknowable.
+    let sd = category_sliced_by_position("$this", &[("a", 1, "*"), ("b", 1, "1")]);
+    let (slices, warnings) = category_slices(&sd);
+    for name in ["a", "b"] {
+        assert!(slices[name].get("match").is_none(), "{slices}");
+        assert!(slices[name].get("min").is_none(), "{slices}");
+    }
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("'a'") && w.contains("min = max")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        observation_error_kinds(&sd, &json!({ "resourceType": "Observation" })),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_position_discriminator_on_a_path_other_than_this_stays_dormant() {
+    // The index is the item's own; no sub-element has one.
+    let sd = category_sliced_by_position("coding", &[("a", 1, "1"), ("b", 0, "*")]);
+    let (slices, warnings) = category_slices(&sd);
+    assert!(slices["a"].get("match").is_none(), "{slices}");
+    assert!(slices["a"].get("min").is_none(), "{slices}");
+    assert!(warnings.iter().any(|w| w.contains("'a'")), "{warnings:?}");
 }
 
 #[test]
@@ -1724,9 +1881,7 @@ fn a_required_binding_slice_counts_the_items_in_the_value_set() {
         kinds(&category("not-in-the-value-set"), Some(FhirVersion::R4)),
         vec!["slice-cardinality".to_string()]
     );
-    // With no pack to expand it, the canonical alone puts nothing in the slice.
-    assert_eq!(
-        kinds(&category("laboratory"), None),
-        vec!["slice-cardinality".to_string()]
-    );
+    // With no pack to expand it, the canonical alone puts nothing in the slice,
+    // and a count that short proves nothing: `min` is not enforced.
+    assert_eq!(kinds(&category("laboratory"), None), Vec::<String>::new());
 }

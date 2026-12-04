@@ -696,7 +696,7 @@
       ]
     },
     {
-      "desc": "binding: ValueSet URL does not match Coding from that set (no expansion here)",
+      "desc": "binding: a ValueSet that cannot be expanded here does not enforce min (the Coding is not matched, but a short count proves nothing)",
       "schemas": ["BindingValueSetObjectSlice"],
       "data": {
         "resourceType": "ResourceWithCodes",
@@ -706,14 +706,7 @@
             "code": "laboratory"
           }
         ]
-      },
-      "errors": [
-        {
-          "type": "slice-cardinality",
-          "path": "ResourceWithCodes.category",
-          "message": "Slice defines the following min cardinality: '1', actual cardinality: '0'"
-        }
-      ]
+      }
     },
     {
       "desc": "binding: ValueSet URL matches only when item literally carries that URL",

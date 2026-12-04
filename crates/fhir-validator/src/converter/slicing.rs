@@ -22,15 +22,21 @@
 //! (the item's code must be in the ValueSet). That is how R5 and R6 define
 //! `value`/`pattern` ("fixed value, pattern, or required binding"). A constant,
 //! when present, wins over the binding. Extensible and weaker bindings do not
-//! discriminate. R5/R6 `position` discriminators (index in the repeating list)
-//! are not translated.
+//! discriminate.
+//!
+//! An R5/R6 `position` discriminator (the item's index in the repeating list)
+//! compiles to a `position` matcher holding the half-open index range the slice
+//! covers. FHIR only allows it when every slice but the last has `min = max`, so
+//! the ranges follow from the cardinalities in declaration order (`$this` is the
+//! only path that names the index). It ANDs with any other discriminator;
+//! a reslice inherits its parent's range.
 //!
 //! `type` and `profile` discriminators become typed [`Match`]
 //! values evaluated at runtime by the engine. Mixed-kind sets (and more than
 //! one typed discriminator) AND together as `type: "all"`. A typed
-//! discriminator whose path goes through `extension('url')` is not translated
-//! (the typed matchers cannot select an extension by url), so its slice stays
-//! dormant with a warning.
+//! discriminator may go through `extension('url')` (`extension('u').value`):
+//! the matcher value carries the step as the key `extension('u')`, and the
+//! engine tests the extensions with that url (any one will do).
 //!
 //! `$this` and `resolve()` discriminators read the type the slice ED declares
 //! for the slice root. With `resolve()` the item is the resolved resource, so a
@@ -99,6 +105,7 @@ pub(super) fn build_slicing(
     warnings: &mut Vec<String>,
 ) -> Option<Slicing> {
     let is_ordered = ordered == Some(true);
+    let positions = position_ranges_for(&slices, discriminators, warnings);
 
     // Pass 1: each slice's own matcher. Whether a slice can match may depend
     // on its reslice parent, so `min` is decided only once all are built.
@@ -114,7 +121,12 @@ pub(super) fn build_slicing(
             reslice,
             slice_is_constraining,
         } = slice_node;
-        let match_ = build_match(&node, discriminators);
+        let match_ = build_slice_match(
+            &node,
+            discriminators,
+            reslice.is_some(),
+            positions.get(&name).copied(),
+        );
         pending.insert(
             name,
             PendingSlice {
@@ -367,7 +379,11 @@ fn find_extension_slice<'a>(ext: &'a super::tree::Node, url: &str) -> Option<&'a
 
 /// Build a match from discriminators, reading constants / type / binding /
 /// profile / cardinality metadata out of the slice subtree.
-fn build_match(node: &super::tree::Node, discriminators: &[EdDiscriminator]) -> Option<Match> {
+fn build_match(
+    node: &super::tree::Node,
+    discriminators: &[EdDiscriminator],
+    position: Option<PositionRange>,
+) -> Option<Match> {
     if discriminators.is_empty() {
         return None;
     }
@@ -384,8 +400,10 @@ fn build_match(node: &super::tree::Node, discriminators: &[EdDiscriminator]) -> 
     let mut binding_group: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::new();
     let mut exists_group: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::new();
     let mut typed: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::new();
+    let mut position_group: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::new();
     for (disc, segs) in parsed {
         match disc.type_.as_str() {
+            "position" => position_group.push((disc, segs)),
             "value" | "pattern" if is_distinguished_by_binding(node, &segs) => {
                 binding_group.push((disc, segs))
             }
@@ -417,7 +435,108 @@ fn build_match(node: &super::tree::Node, discriminators: &[EdDiscriminator]) -> 
         let this_resolve = segs.iter().any(|s| matches!(s, DSeg::Resolve));
         parts.push(build_typed_match(node, disc, segs, this_resolve)?);
     }
+    if !position_group.is_empty() {
+        // The index is the item's own, so only `$this` names it.
+        if position_group.iter().any(|(_, segs)| !segs.is_empty()) {
+            return None;
+        }
+        parts.push(build_position_match(position?));
+    }
     and_matches(parts)
+}
+
+/// Build one slice's matcher. A reslice child inherits its parent's index
+/// range (the engine only tries it on items the parent matched), so its own
+/// `position` discriminators are dropped.
+///
+/// Kept out of line, like [`position_ranges_for`]: `build_slicing` sits in the
+/// `finalize` recursion, and every byte of its frame counts against the stack
+/// the deepest accepted element id has (`converter_tests`).
+#[inline(never)]
+fn build_slice_match(
+    node: &Node,
+    discriminators: &[EdDiscriminator],
+    is_reslice: bool,
+    position: Option<PositionRange>,
+) -> Option<Match> {
+    if is_reslice && discriminators.iter().any(|d| d.type_ == "position") {
+        let own: Vec<EdDiscriminator> = discriminators
+            .iter()
+            .filter(|d| d.type_ != "position")
+            .cloned()
+            .collect();
+        return build_match(node, &own, position);
+    }
+    build_match(node, discriminators, position)
+}
+
+/// The half-open index range `[from, to)` a `position` slice covers in the
+/// sliced array; `to` is `None` for a slice that runs to the end.
+type PositionRange = (u64, Option<u64>);
+
+/// Index ranges when any discriminator is `position`; empty otherwise.
+#[inline(never)]
+fn position_ranges_for(
+    slices: &IndexMap<String, SliceNode>,
+    discriminators: &[EdDiscriminator],
+    warnings: &mut Vec<String>,
+) -> IndexMap<String, PositionRange> {
+    if discriminators.iter().any(|d| d.type_ == "position") {
+        position_ranges(slices, warnings)
+    } else {
+        IndexMap::new()
+    }
+}
+
+/// Index ranges for a slicing discriminated by `position`.
+///
+/// FHIR: the slices are differentiated by index, "only possible if all but the
+/// last slice have min=max cardinality, and the (optional) last slice contains
+/// other undifferentiated elements". So each slice takes the next `min` items
+/// in declaration order, and a last slice with `min` != `max` takes the rest.
+/// Reslices do not take a range of their own. Empty when the rule does not
+/// hold (the slices stay dormant, with a warning).
+fn position_ranges(
+    slices: &IndexMap<String, SliceNode>,
+    warnings: &mut Vec<String>,
+) -> IndexMap<String, PositionRange> {
+    let top_level: Vec<(&String, &SliceNode)> =
+        slices.iter().filter(|(_, s)| s.reslice.is_none()).collect();
+    let mut out = IndexMap::new();
+    let mut start = 0u64;
+    for (i, (name, slice)) in top_level.iter().enumerate() {
+        let fixed = slice.min.filter(|min| slice.max == Some(*min));
+        let is_last = i + 1 == top_level.len();
+        let end = match fixed {
+            Some(len) => Some(start.saturating_add(len)),
+            None if is_last => None,
+            None => {
+                warnings.push(format!(
+                    "slice '{name}': a position discriminator needs min = max on every slice \
+                     but the last; slices kept without match or min"
+                ));
+                return IndexMap::new();
+            }
+        };
+        out.insert((*name).clone(), (start, end));
+        if let Some(end) = end {
+            start = end;
+        }
+    }
+    out
+}
+
+fn build_position_match((from, to): PositionRange) -> Match {
+    let mut range = Map::new();
+    range.insert("from".to_string(), json!(from));
+    if let Some(to) = to {
+        range.insert("to".to_string(), json!(to));
+    }
+    Match {
+        type_: Some("position".to_string()),
+        value: Some(Value::Object(range)),
+        resolve_ref: None,
+    }
 }
 
 /// A `value`/`pattern` discriminator whose slices are told apart by a required
@@ -472,15 +591,6 @@ fn build_typed_match(
     segs: &[DSeg],
     resolve_ref: bool,
 ) -> Option<Match> {
-    // The typed matchers walk plain element keys and cannot select an extension
-    // by url. Dropping that step would test the same key on the sliced item
-    // itself (`extension('u').value` becoming `value`), matching the wrong
-    // items and missing the right ones. Refuse instead: the slice stays
-    // dormant with a warning, as it was before typed matchers existed.
-    // `exists` and `value`/`pattern` have their own extension handling.
-    if segs.iter().any(|s| matches!(s, DSeg::Extension(_))) {
-        return None;
-    }
     match disc.type_.as_str() {
         "type" => {
             let (target, rsegs) = resolve_path(node, segs)?;
@@ -826,22 +936,21 @@ fn constant_of(node: &super::tree::Node) -> Option<Value> {
 }
 
 /// Nest a type/profile/binding leaf under the resolved JSON keys so the
-/// engine walks the same path at mark time (`$this` stays a scalar).
+/// engine walks the same path at mark time (`$this` stays a scalar). An
+/// `extension('url')` step becomes the key `extension('url')`, which no element
+/// name can equal; the engine reads it as "the extensions with this url".
 fn match_value_from_rsegs(rsegs: &[RSeg], leaf: Value) -> Value {
-    let keys: Vec<&str> = rsegs
+    let keys: Vec<String> = rsegs
         .iter()
-        .filter_map(|r| match r {
-            RSeg::Key(k) => Some(k.as_str()),
-            RSeg::Extension(_) => {
-                // `build_typed_match` refuses paths with extension steps.
-                debug_assert!(false, "typed matchers cannot carry an extension step");
-                None
-            }
+        .map(|r| match r {
+            RSeg::Key(k) => k.clone(),
+            RSeg::Extension(url) => format!("extension('{url}')"),
         })
         .collect();
     if keys.is_empty() {
         return leaf;
     }
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let mut map = Map::new();
     // Typed matchers walk objects; they fan out over an instance array
     // themselves, so this nesting stays an object even when a segment repeats.

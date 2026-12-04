@@ -52,11 +52,16 @@
 //!   from REST). An unresolved reference does not match. The engine never hits
 //!   storage itself. `binding` comes from a `value`/`pattern` discriminator
 //!   whose slice has a required binding and no constant (the R5/R6 definition;
-//!   FHIR has no binding discriminator type); R5/R6 `position` discriminators
-//!   are not translated. A binding matcher that names a ValueSet canonical
+//!   FHIR has no binding discriminator type). `type` and `profile` paths may
+//!   go through `extension('url')`. An R5/R6 `position` discriminator
+//!   (`$this`) becomes a `position` matcher with the slice's index range, derived
+//!   from `min = max` on every slice but the last. A binding matcher that names a
+//!   ValueSet canonical
 //!   expands against `ValidationOptions::slice_terminology` (package layers,
 //!   then core). With only `slice_binding_version` set, the walk uses that
-//!   version's embedded core pack. HFS write/`$validate` passes the request
+//!   version's embedded core pack. A slice whose ValueSet no layer can expand
+//!   does not enforce `min` (a short count proves nothing); `max` still applies.
+//!   HFS write/`$validate` passes the request
 //!   version's offline terminology. Mixed-kind discriminator sets AND as
 //!   `type: "all"`. `resolve()` is in-scope plus optional store prefetch.
 //! - `refers` (reference target types) is enforced when

@@ -278,7 +278,10 @@ pub struct Slice {
 #[serde(rename_all = "camelCase")]
 pub struct Match {
     /// `pattern` | `binding` | `profile` | `type` | `exists` | `extension` |
-    /// `all`. `exists` carries `[{path, exists}]`; `extension` a `{url, pattern |
+    /// `position` | `all`. `position` carries `{from, to?}`, the half-open index
+    /// range of the sliced array the slice covers (no `to`: to the end). A
+    /// `type`, `profile` or `binding` path may use the key `extension('url')`
+    /// to step into the extensions with that url. `exists` carries `[{path, exists}]`; `extension` a `{url, pattern |
     /// extension}` chain. `all` ANDs an array of nested match objects.
     /// `resolve-ref` follows a Reference against the instance graph plus any
     /// `ValidationOptions::resolution_resources` the caller supplied.

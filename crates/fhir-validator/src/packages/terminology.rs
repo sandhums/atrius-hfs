@@ -278,6 +278,12 @@ impl std::fmt::Debug for OfflineTerminology {
 }
 
 impl OfflineTerminology {
+    /// Whether any layer (a package, then core) can expand `value_set`.
+    pub fn expands(&self, value_set: &str) -> bool {
+        self.packages.iter().any(|pkg| pkg.knows(value_set))
+            || self.core.as_ref().is_some_and(|core| core.knows(value_set))
+    }
+
     pub fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool> {
         for pkg in &self.packages {
             if pkg.knows(value_set) {
