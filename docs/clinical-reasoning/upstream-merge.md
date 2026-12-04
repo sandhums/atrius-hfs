@@ -258,7 +258,39 @@ Merge carefully — do **not** replace the whole file with an old feat copy (you
 | File | Atrius change |
 |------|----------------|
 | `src/packages/resolve.rs` | Listed `HFS_FHIR_PACKAGES` only — do not walk `package.json` dependencies (that pulls `ndhm.in` and fails offline) |
-| `src/converter/slicing.rs` | Discriminator coverage: `type` / `profile` / `binding` / `exists` / `extension('url')`; `resolve()` is in-scope only (`contained` / Bundle entries). Ordered slice ordinals. Helios **#3402** (slice discriminators through repeating elements) does **not** replace this file: keep the fork matchers. Port the repeating-shape fix into `insert_nested` (resolved keys, `schema.array` → one array item, siblings merge into it) and match `pattern` with `is_slice_match`. Typed matchers stay objects and fan out over an instance array in `typed_match`. Take Helios's regenerated core packs and `is_partial_match` any-order array rule (FHIR pattern[x]). |
+| `src/converter/slicing.rs` (+ `converter/tree.rs`, `converter/mod.rs`, `engine/slicing.rs`) | Slice matchers: `value`/`pattern` (a constant, or with no constant a required binding → `binding` matcher), `type`, `profile`, `exists`, `extension('url')`, `resolve()` (REST prefetch fills `resolution_resources`). Ordered slice ordinals. A slice keeps `min` only when the engine can fill it (`can_match`). Helios **#3402** (slice discriminators through repeating elements) does **not** replace this file: keep the fork matchers. Port the repeating-shape fix into `insert_nested` (resolved keys, `schema.array` → one array item, siblings merge into it) and match `pattern` with `is_slice_match`. Typed matchers stay objects and fan out over an instance array in `typed_match`. Take Helios's regenerated core packs and `is_partial_match` any-order array rule (FHIR pattern[x]). **Decisions, and what a merge must not undo: [Slice matchers](#slice-matchers-fork-decisions).** |
+
+### Slice matchers (fork decisions)
+
+Decided 3–4 Dec 2026. Helios at `ec97e3493` (#3402) evaluates **only** `pattern` slice matchers and emits only `pattern`; its `lib.rs` says `type`, `profile`, `binding` and `resolve-ref` are "parsed but inert". The fork evaluates and emits all of them. These are the rules to keep on a merge.
+
+**Keep (fork behaviour that Helios does not have):**
+
+- **No `binding` discriminator type.** FHIR has none (`value | exists | pattern | type | profile`, plus `position` in R5/R6; checked against `crates/fhir-gen/resources/*/valuesets.json`). R5/R6 define `value`/`pattern` as "fixed value, pattern, or required ValueSet binding". The converter compiles a `value`/`pattern` discriminator with **no** fixed/pattern constant and a **required** binding to the `binding` matcher; a constant wins; weaker bindings do not discriminate. A discriminator typed `"binding"` is not translated. The engine's `binding` *match type* stays (it is the schema matcher, not a discriminator). Fixture `tests/fixtures/structuredefinitions/binding-slice.json` uses `value`.
+- **`min` only when the engine can fill the slice.** `can_match` mirrors `slice_matches_with_reslice`: a plain slice needs its own matcher; a `sliceIsConstraining` slice with no matcher matches nothing (no inheritance); a `parent/child` reslice needs a parent that can match (cycles and missing parents cannot). Otherwise: warning, no `min`. Never restore `min: if reslice/constraining` unconditionally.
+- **Typed matchers refuse `extension('url')`.** `type` / `profile` through `extension('u').value[x]` are not translated (dormant, warning); the step used to be dropped, matching the wrong node. `value`/`pattern` and `exists` through an extension stay supported (`extension` matcher). Follow-up, not done.
+- **`$this` / `resolve()` read the slice root's type.** `Node.declared: Option<Box<DeclaredType>>` carries the slice ED's type and `targetProfile`s. It **must stay one boxed field**: `the_deepest_accepted_element_id_converts_on_half_a_worker_stack` pins the `finalize` frame, and two plain fields overflowed it. `type@resolve()` compares against the resolved resource's core type (not `Reference`); `profile@resolve()` against the `targetProfile`s. A type the engine cannot infer from JSON (`Identifier`, `Period`, `BackboneElement`, ...) is not translated.
+- **Several candidates are any-of.** `Match.value` for `type` / `profile` / `binding` is a string **or an array of strings**; `typed_match` has an `Array` first arm. Do not cut to the first target or profile.
+- **Canonical versus code by scheme.** `binding_matches` uses `is_canonical` (`http://`, `https://`, `urn:`), not `contains('/')`; `mg/dL` is a code.
+- **`position` (R5/R6) is not translated.** Dormant with a warning. Follow-up.
+- **REST supplies the data the matchers need.** `ValidationService::validate_resource` sets `slice_terminology` (per-version `OfflineTerminology`, package layers then core), `slice_binding_version` and `resolution_resources` (`prefetch_resolve`, `ee173489a`). Without them a `binding` ValueSet canonical matches only a literal URL, and `resolve()` sees only `contained` and Bundle entries.
+
+**Where it lives.** `dce0f4891` and `a323f7123`, **currently only on `chore/flat-fhir-models`** (not yet on `feat-clinical-reasoning`): the `min` rule, extension refusal, slice-root type, any-of, binding via `value`/`pattern`, scheme-based canonicals. Merge that branch into feat before the next Helios sync, or the keep-list above is not on the branch being merged.
+
+**Upstream PR (paused).** `feat/validator-slice-matchers` in the sibling worktree `atrius-hfs-upstream-slice-matchers`, one unpushed commit `0bef3add8` on `ec97e3493`. It is the upstream-shaped version of the same feature and differs from the fork on purpose:
+
+| | Fork | Upstream PR |
+|---|---|---|
+| `resolve()` matchers | on; REST prefetch fills `resolution_resources` | **off** (`ConvertOptions::resolve_matchers`, default false); no prefetch upstream |
+| `binding` matchers | on; `slice_terminology` + core | on **only in REST** (`ConvertOptions::binding_matchers`, `slice_binding_version` set per request); default false for `convert()` |
+| `convert()` | always emits both | unchanged signature; `convert_with(sd, &ConvertOptions)` takes the flags |
+| IG package terminology (`packages/`, `OfflineTerminology`) | fork-only | not in the PR (upstream has no IG packages) |
+
+The PR gates `resolve()` and binding because upstream REST gives the engine nothing to resolve or expand against, so a slice with `min >= 1` would reject valid resources. The fork does not take the gate.
+
+**If the upstream PR (or its gate) reaches `main`:** a merge brings `ConvertOptions`, `convert_with`, `FinalizeCx` (in `tree.rs`) and a gated `build_match`. Keep the fork's matchers **on**: either default both flags to `true` in the fork or make `upsert_stored_profile` in `crates/rest/src/validation.rs` call `convert_with` with both flags set. A merge that takes the gate and leaves REST on `convert(sd)` compiles, but every `resolve()` and required-binding slice silently loses its matcher and `min`; only the converter/REST slice tests notice. Do not merge `converter/slicing.rs` whole in either direction.
+
+**Follow-ups planned upstream (not done):** REST prefetch for `resolve()` (the fork's `ee173489a` is the source); an engine rule that a slice whose ValueSet cannot be expanded does not enforce `min` (today a stored upstream profile that slices by a required binding to a non-core ValueSet reports `slice-cardinality`); typed discriminators through `extension('url')`; `position`.
 
 ### `crates/cds-hooks`
 
@@ -411,6 +443,7 @@ Merge order: `main` → cds-stack → clinical-reasoning integration.
 - [ ] `cargo test -p helios-rest --features R4,sqlite` (includes `--lib`; do not skip — Helios 501 PATCH unit tests)
 - [ ] `cargo test -p helios-rest --features R4,sqlite,subscriptions` (the line above compiles out subscription handlers and `$events` tests)
 - [ ] `cargo test -p helios-hts --features R4,sqlite` (full suite, not `--lib`; Helios HTS contract tests are integration tests)
+- [ ] `cargo test -p helios-fhir-validator --features R4,fhirpath` — `converter_tests` and the engine `slice_match_tests` pin the [slice matcher decisions](#slice-matchers-fork-decisions); the stack-depth test `the_deepest_accepted_element_id_converts_on_half_a_worker_stack` must pass. If `ConvertOptions` arrived in the merge, confirm `crates/rest/src/validation.rs` still turns both flags on
 - [ ] No accidental deletion of `handlers/sof/`, `bulk_submit`, or `persistence/src/sof/`
 - [ ] No resurrection of `fhir-validation*` or `HFS_PROFILE_MANIFEST`
 - [ ] `schema_migrations` dispatch still present in SQLite and Postgres schema.rs
@@ -451,6 +484,11 @@ Checked against `feat-clinical-reasoning` after the 3 Dec sync (`d0e5ca153`). Th
 - `Principal` matches Helios: `Default`, `LaunchContext.fhir_user`. Fork extras that stay are `stub` / `with_fhir_user` / `audit_agent_identity` and `HFS_AUTH_REQUIRE_TENANT_CLAIM` (distinct from `HFS_TENANT_STRICT_VALIDATION`).
 - `helios_fhir/** merge=ours` is not a rule. Do not add it.
 - ICD items 1–4 in `crates/hts/docs/fork-icd-import-expand-subsumes-2026-09-20.md` (fast path, cycle guard, closure rebuild, DELETE-204) stay dropped. `:in` paging stays.
+
+## Playbook corrections (4 Dec 2026)
+
+- The validator row said the fork covered a `binding` **discriminator** and that `resolve()` was in-scope only. FHIR has no `binding` discriminator type (R5/R6 fold a required binding into `value`/`pattern`), and the fork has prefetched stored resources into `resolution_resources` since `ee173489a`. The row and [Slice matchers](#slice-matchers-fork-decisions) now say so.
+- The fork and the paused upstream PR are not the same code: the PR gates `resolve()` and binding behind `ConvertOptions`, the fork does not. Do not "sync" them by copying `converter/slicing.rs`.
 
 ## Last feat sync
 
