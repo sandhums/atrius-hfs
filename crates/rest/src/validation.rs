@@ -118,6 +118,8 @@ pub struct ValidationService {
     suppress_constraints: Vec<String>,
     /// Escalate terminology-service failures to errors.
     terminology_fail_closed: bool,
+    /// `HFS_VALIDATION_EXTENSIBLE_BINDINGS`.
+    check_extensible_bindings: bool,
     /// Validate against `meta.profile` claims.
     use_meta_profiles: bool,
     unknown_profile: UnknownProfilePolicy,
@@ -146,6 +148,7 @@ impl Default for ValidationService {
             terminology_override: None,
             suppress_constraints: vec!["dom-6".to_string()],
             terminology_fail_closed: false,
+            check_extensible_bindings: false,
             use_meta_profiles: true,
             unknown_profile: UnknownProfilePolicy::Warn,
             tenant_profiles: Some(DashMap::new()),
@@ -217,6 +220,7 @@ impl ValidationService {
             terminology_override: None,
             suppress_constraints: config.suppress_constraints.clone(),
             terminology_fail_closed: config.terminology_fail == "closed",
+            check_extensible_bindings: config.extensible_bindings,
             use_meta_profiles: config.meta_profiles,
             unknown_profile,
             tenant_profiles: config.stored_profiles.then(DashMap::new),
@@ -314,7 +318,7 @@ impl ValidationService {
             terminology: terminology.as_deref(),
             suppress_constraints: &self.suppress_constraints,
             terminology_fail_closed: self.terminology_fail_closed,
-            check_extensible_bindings: false,
+            check_extensible_bindings: self.check_extensible_bindings,
         };
         let validation = validator.validate(resource, version, &opts, &handlers);
         if runs_off_the_async_workers(resource) {
@@ -1178,6 +1182,188 @@ mod tests {
             let r5 = service.terminology_for(FhirVersion::R5).unwrap();
             assert!(r5.validate_code(vs, &code).await.unwrap());
         }
+    }
+
+    /// `Condition.category` is extensible to the core `condition-category` set,
+    /// which the embedded pack expands (most v2/v3-based sets it does not).
+    fn condition_category(code: &str) -> Value {
+        json!({
+            "resourceType": "Condition",
+            "subject": { "reference": "Patient/p1" },
+            "category": [{ "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/condition-category",
+                "code": code
+            }] }]
+        })
+    }
+
+    fn binding_issues(issues: &[ValidationError]) -> Vec<&ValidationError> {
+        issues
+            .iter()
+            .filter(|e| e.kind == ErrorKind::TerminologyBinding)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn extensible_bindings_are_unchecked_unless_configured() {
+        let service =
+            ValidationService::from_config(&ValidationConfig::default(), None, FhirVersion::R4)
+                .unwrap();
+        let issues = service
+            .validate_resource(
+                FhirVersion::R4,
+                &condition_category("xyz"),
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert!(binding_issues(&issues).is_empty(), "{issues:?}");
+    }
+
+    #[tokio::test]
+    async fn configured_extensible_bindings_warn_and_never_reject() {
+        let config = ValidationConfig {
+            extensible_bindings: true,
+            ..Default::default()
+        };
+        let service = ValidationService::from_config(&config, None, FhirVersion::R4).unwrap();
+        let outside = service
+            .validate_resource(
+                FhirVersion::R4,
+                &condition_category("xyz"),
+                Vec::new(),
+                None,
+            )
+            .await;
+        let found = binding_issues(&outside);
+        assert_eq!(found.len(), 1, "{outside:?}");
+        assert_eq!(found[0].severity, Severity::Warning);
+        assert!(found[0].message.contains("condition-category"), "{found:?}");
+        let inside = service
+            .validate_resource(
+                FhirVersion::R4,
+                &condition_category("problem-list-item"),
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert!(binding_issues(&inside).is_empty(), "{inside:?}");
+    }
+
+    const PROBE_PROFILE: &str = "http://example.org/StructureDefinition/rest-slice-probe";
+
+    /// A stored Observation profile with two slices REST must keep live:
+    /// `category:lab`, told apart only by a required binding (no constant), and
+    /// `hasMember:obs`, told apart by `type` through `resolve()`.
+    fn slice_probe_profile() -> Value {
+        json!({
+            "resourceType": "StructureDefinition",
+            "id": "rest-slice-probe",
+            "url": PROBE_PROFILE,
+            "name": "RestSliceProbe",
+            "status": "active",
+            "kind": "resource",
+            "abstract": false,
+            "type": "Observation",
+            "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Observation",
+            "derivation": "constraint",
+            "differential": { "element": [
+                { "id": "Observation", "path": "Observation" },
+                {
+                    "id": "Observation.category", "path": "Observation.category",
+                    "slicing": { "discriminator": [{ "type": "value", "path": "$this" }],
+                                 "rules": "open" }
+                },
+                {
+                    "id": "Observation.category:lab", "path": "Observation.category",
+                    "sliceName": "lab", "min": 1, "max": "1",
+                    "type": [{ "code": "CodeableConcept" }],
+                    "binding": { "strength": "required",
+                                 "valueSet": "http://hl7.org/fhir/ValueSet/observation-category" }
+                },
+                {
+                    "id": "Observation.hasMember", "path": "Observation.hasMember",
+                    "slicing": { "discriminator": [{ "type": "type", "path": "resolve()" }],
+                                 "rules": "open" }
+                },
+                {
+                    "id": "Observation.hasMember:obs", "path": "Observation.hasMember",
+                    "sliceName": "obs", "min": 1,
+                    "type": [{ "code": "Reference", "targetProfile":
+                        ["http://hl7.org/fhir/StructureDefinition/Observation"] }]
+                }
+            ] }
+        })
+    }
+
+    /// An Observation claiming the probe profile, with one category coded as
+    /// `category` and one `hasMember` pointing at a contained resource of
+    /// `member_type`.
+    fn slice_probe_instance(category: &str, member_type: &str) -> Value {
+        let mut member = json!({ "resourceType": member_type, "id": "m1" });
+        if member_type == "Observation" {
+            member["status"] = json!("final");
+            member["code"] = json!({ "text": "member" });
+        }
+        json!({
+            "resourceType": "Observation",
+            "meta": { "profile": [PROBE_PROFILE] },
+            "contained": [member],
+            "status": "final",
+            "code": { "text": "probe" },
+            "category": [{ "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                "code": category
+            }] }],
+            "hasMember": [{ "reference": "#m1" }]
+        })
+    }
+
+    /// The `slice-cardinality` issues, as `(path, message)`.
+    async fn slice_cardinality(service: &ValidationService, resource: &Value) -> Vec<String> {
+        service
+            .validate_resource(FhirVersion::R4, resource, Vec::new(), Some("t1"))
+            .await
+            .into_iter()
+            .filter(|e| e.kind == ErrorKind::SliceCardinality)
+            .map(|e| e.path)
+            .collect()
+    }
+
+    /// Guards the fork decision that `resolve()` and required-binding slice
+    /// matchers stay on in REST (see `docs/clinical-reasoning/upstream-merge.md`,
+    /// "Slice matchers"). A merge that takes upstream's gated `build_match` and
+    /// leaves `upsert_stored_profile` on `convert(sd)`, or stops passing
+    /// `slice_terminology` / `slice_binding_version`, silently drops the
+    /// matchers: the slices lose their `min` and every case below passes as
+    /// valid. Only a live matcher reports the out-of-slice items.
+    #[tokio::test]
+    async fn stored_profiles_keep_resolve_and_required_binding_slice_matchers() {
+        let service =
+            ValidationService::from_config(&ValidationConfig::default(), None, FhirVersion::R4)
+                .unwrap();
+        service.upsert_stored_profile("t1", FhirVersion::R4, &slice_probe_profile());
+
+        let valid = slice_probe_instance("laboratory", "Observation");
+        assert_eq!(
+            slice_cardinality(&service, &valid).await,
+            Vec::<String>::new(),
+            "both slices are filled"
+        );
+
+        let not_in_value_set = slice_probe_instance("not-a-category", "Observation");
+        assert_eq!(
+            slice_cardinality(&service, &not_in_value_set).await,
+            vec!["Observation.category".to_string()],
+            "the binding matcher must judge the code against the ValueSet"
+        );
+
+        let wrong_member = slice_probe_instance("laboratory", "Patient");
+        assert_eq!(
+            slice_cardinality(&service, &wrong_member).await,
+            vec!["Observation.hasMember".to_string()],
+            "the resolve() matcher must judge the referenced resource's type"
+        );
     }
 
     #[test]

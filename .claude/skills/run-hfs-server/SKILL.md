@@ -349,6 +349,7 @@ StructureDefinitions (per tenant) become validatable profiles on write.
 | `HFS_VALIDATION_TERMINOLOGY` | `embedded` | Required-binding checks: `off`, `embedded` (offline FHIR core value sets), `remote` (`$validate-code` against `HFS_TERMINOLOGY_SERVER`), or `tiered` (embedded hit/miss; HTS for ValueSets not in the pack) |
 | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | `3000` | Per-check terminology timeout |
 | `HFS_VALIDATION_TERMINOLOGY_FAIL` | `open` | Terminology outage posture: `open` (warn) or `closed` (error) |
+| `HFS_VALIDATION_EXTENSIBLE_BINDINGS` | `false` | Also check `extensible` bindings; a miss is a warning, never a rejection |
 | `HFS_VALIDATION_STORED_PROFILES` | `true` | Maintain per-tenant profile registries from stored StructureDefinitions |
 
 Note: tenant profile registries are in-memory and populated by

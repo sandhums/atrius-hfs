@@ -67,8 +67,10 @@
 //! - `refers` (reference target types) is enforced when
 //!   `ValidationOptions::enforce_refers` is set (off by default for suite parity).
 //! - `extensible`-strength bindings warn when
-//!   `EffectHandlers::check_extensible_bindings` is set; only `required` is
-//!   checked by default.
+//!   `EffectHandlers::check_extensible_bindings` is set (HFS:
+//!   `HFS_VALIDATION_EXTENSIBLE_BINDINGS`); only `required` is checked by
+//!   default. Offline, only ValueSets a package layer or the core pack expands
+//!   are judged; most v2/v3-based core sets are not in the pack and pass.
 //! - Constraint evaluation uses per-node invariant evaluation (see
 //!   `fhirpath_effects`); `%resource`/`%rootResource`/`%context` resolve to
 //!   the root resource, so invariants relying on

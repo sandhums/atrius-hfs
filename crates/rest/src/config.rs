@@ -42,6 +42,7 @@
 //! | `HFS_VALIDATION_TERMINOLOGY` | embedded | Required-binding checks: `off`, `embedded` (offline FHIR core value sets), `remote` (`$validate-code` against `HFS_TERMINOLOGY_SERVER`), or `tiered` (embedded hit/miss, HTS on ValueSets not in the pack) |
 //! | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | 3000 | Per-check terminology timeout |
 //! | `HFS_VALIDATION_TERMINOLOGY_FAIL` | open | Terminology outage posture: open (warn) or closed (error) |
+//! | `HFS_VALIDATION_EXTENSIBLE_BINDINGS` | false | Also check `extensible` bindings; a code outside the ValueSet is a warning, never a rejection |
 //! | `HFS_VALIDATION_STORED_PROFILES` | true | Maintain per-tenant profile registries from stored StructureDefinitions |
 //! | `HFS_FHIR_PACKAGE_CACHE` | (none) | Curated FHIR NPM package cache root (offline materialization and terminology) |
 //! | `HFS_FHIR_PACKAGES` | (none) | Comma-separated `name@version` packages to overlay (listed packages only). Their terminology joins the FHIR versions in each `package.json` |
@@ -620,6 +621,9 @@ pub struct ValidationConfig {
     /// Terminology outages: `open` (warn and proceed) or `closed`
     /// (treat as validation errors).
     pub terminology_fail: String,
+    /// Also check `extensible`-strength bindings. A miss is a warning issue,
+    /// so it never rejects a write; `required` misses stay errors.
+    pub extensible_bindings: bool,
     /// Maintain per-tenant profile registries from stored
     /// StructureDefinitions (updated on StructureDefinition writes).
     pub stored_profiles: bool,
@@ -651,6 +655,7 @@ impl Default for ValidationConfig {
             terminology: "embedded".to_string(),
             terminology_timeout_ms: 3000,
             terminology_fail: "open".to_string(),
+            extensible_bindings: false,
             stored_profiles: true,
             package_cache: None,
             packages: Vec::new(),
@@ -701,6 +706,8 @@ impl ValidationConfig {
             terminology_fail: env
                 .string("HFS_VALIDATION_TERMINOLOGY_FAIL")
                 .unwrap_or(d.terminology_fail),
+            extensible_bindings: env
+                .flag("HFS_VALIDATION_EXTENSIBLE_BINDINGS", d.extensible_bindings),
             stored_profiles: env.flag("HFS_VALIDATION_STORED_PROFILES", d.stored_profiles),
             package_cache: env
                 .string("HFS_FHIR_PACKAGE_CACHE")
