@@ -1553,7 +1553,7 @@ async fn start_mongodb(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -1825,6 +1825,7 @@ fn mount_ui(
         moving_secs: u32::try_from(config.dashboard_refresh_secs).unwrap_or(u32::MAX),
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
+    helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
         env!("CARGO_PKG_VERSION"),
@@ -1876,6 +1877,13 @@ async fn init_auth_with_audit(
     tenant_url_routing: bool,
     public_base_url: &str,
 ) -> anyhow::Result<(AuthConfig, Option<Arc<AuthMiddlewareState>>)> {
+    let value_errors = AuthConfig::env_value_errors();
+    if !value_errors.is_empty() {
+        anyhow::bail!(
+            "Invalid auth configuration:\n  - {}",
+            value_errors.join("\n  - ")
+        );
+    }
     let auth_config = AuthConfig::from_env();
 
     if !auth_config.enabled {
@@ -2904,7 +2912,7 @@ async fn start_sqlite(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, Some(backend.clone())));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -3140,8 +3148,9 @@ fn wire_reindex(
 /// Builds the deferred bulk-submit hook using the existing submit-worker
 /// concurrency as the per-process automatic reindex limit, plus where to clear
 /// the persisted "this manifest still owes a rebuild" marker when a generation
-/// finishes (#1125). Without a ledger (`None`) nothing is recorded and a
-/// restart cannot resume, as before.
+/// finishes (#1125). Without a ledger (`None`) the marker is never cleared:
+/// that is for tests only, and every startup path goes through
+/// [`automatic_reindex_hook_with_ledger`], which requires one (#3271).
 ///
 /// Split into this function and [`automatic_reindex_hook_with_ledger`] so a
 /// test can read the concrete `ReindexOnFinish`'s `batch_bytes()` (#1499)
@@ -3180,6 +3189,12 @@ fn build_automatic_reindex_hook(
 /// `Arc<dyn DeferredReindexHook>`, the shape every wiring site outside tests
 /// needs. See that function's doc comment for what it configures and why the
 /// two are split (#1499).
+///
+/// `ledger` is the deployment's bulk-submit job store, and is not optional:
+/// a startup path that records the "rebuild owed" marker but hands the hook
+/// nothing to clear it with re-runs every completed rebuild on every restart
+/// (#3271). A store that keeps no marker (S3) is still passed; clearing is a
+/// no-op there.
 #[cfg(any(
     feature = "sqlite",
     feature = "postgres",
@@ -3189,9 +3204,9 @@ fn build_automatic_reindex_hook(
 fn automatic_reindex_hook_with_ledger(
     op: Arc<ReindexOperation>,
     config: &ServerConfig,
-    ledger: Option<Arc<dyn helios_persistence::search::DeferredReindexLedger>>,
+    ledger: Arc<dyn helios_persistence::search::DeferredReindexLedger>,
 ) -> Arc<dyn helios_persistence::core::DeferredReindexHook> {
-    Arc::new(build_automatic_reindex_hook(op, config, ledger))
+    Arc::new(build_automatic_reindex_hook(op, config, Some(ledger)))
 }
 
 /// Ops bundle for a backend that indexes itself — the standalone deployments
@@ -3586,6 +3601,11 @@ async fn build_bulk_submit(
             "$bulk-submit fetches from any public origin a submitter names; list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS to confine it"
         );
     }
+    if trusted_providers.names_are_resolved_by_a_proxy() {
+        tracing::warn!(
+            "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: $bulk-submit requests go through that proxy, which resolves the host names. A name that resolves here only to loopback, private or link-local addresses is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS or have the proxy refuse internal destinations"
+        );
+    }
     // Which tenants may have HFS present its outbound identity at which
     // provider (HFS_BULK_SUBMIT_PROVIDER_TENANTS); empty maps none.
     let provider_tenants =
@@ -3597,9 +3617,12 @@ async fn build_bulk_submit(
                 "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set but HFS_BULK_SUBMIT_PROVIDER_TENANTS maps no Data Provider to a tenant: every $bulk-submit kick-off that names an oauthMetadataUrl is refused with 403 until it does (origin=tenant1|tenant2, comma-separated)"
             );
         }
-        if !AuthConfig::from_env().enabled {
+        let auth_enabled = AuthConfig::from_env().enabled;
+        cfg.check_outbound_oauth_auth(auth_enabled)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if !auth_enabled {
             tracing::warn!(
-                "authentication is disabled and $bulk-submit outbound OAuth is configured: any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity"
+                "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH is set: authentication is disabled and $bulk-submit outbound OAuth is configured, so any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity (local development and CI only)"
             );
         }
     } else if !provider_tenants.is_empty() {
@@ -4079,7 +4102,7 @@ async fn start_sqlite_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, Some(sqlite.clone())));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, sqlite.clone()));
     // Bulk ingestion runs on the SQLite primary's engine, but wrapped so that
     // finished manifests sync their resources into Elasticsearch — the raw
     // primary skips local indexing when search is offloaded, and without the
@@ -4229,7 +4252,7 @@ async fn start_postgres(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -4455,7 +4478,7 @@ async fn start_postgres_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, pg.clone()));
     // Wrapped like sqlite-es: finished manifests sync their ingested
     // resources into Elasticsearch, which the raw primary never does (#882),
     // unless fast-load's post-manifest reindex covers it (#903); rollbacks are
@@ -4702,7 +4725,7 @@ async fn start_mongodb_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, mongo.clone()));
     // Bulk submit runs against the MongoDB primary, which hosts its own job
     // state, but wrapped like sqlite-es and pg-es so finished manifests sync
     // their resources into Elasticsearch (#882). The comment this replaces said
@@ -5184,7 +5207,7 @@ async fn start_s3_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, s3.clone()));
     let bulk_submit = if s3.supports_bulk_submit_worker() {
         let submit_jobs = composite_submit_jobs(
             s3.clone(),

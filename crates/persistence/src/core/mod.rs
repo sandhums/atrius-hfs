@@ -194,7 +194,8 @@ pub use history::{
 };
 pub use patch::{
     PatchError, apply_patch, apply_patch_for_version, apply_resource_patch, bundle_patch_format,
-    decode_bundle_patch_resource, patch_format_from_bundle_resource, patched_from_bundle_entry,
+    decode_bundle_patch_resource, patch_format_from_bundle_resource, patch_tests_stored_content,
+    patched_from_bundle_entry,
 };
 pub use preconditions::{
     EntityTag, EntityTagPrecondition, MalformedPrecondition, bundle_if_match_gate,
