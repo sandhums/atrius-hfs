@@ -135,6 +135,7 @@ fn resolve_system_id_with_version_cached(
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
     if let Some(rec) = row.as_ref()
+        && !super::request_scope::cancelled()
         && let Ok(mut w) = cs_system_id_cache.write()
     {
         w.insert(url.to_owned(), rec.clone());
@@ -476,7 +477,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let backend = self.clone();
 
         let probe_url_inner = probe_url_short_owned.clone();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let probe_t_in_blocking = std::time::Instant::now();
             let probe_pre_spawn_ms =
                 probe_t_pre_spawn.elapsed().as_micros() as f64 / 1000.0;
@@ -1299,7 +1300,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
     ) -> Result<Option<String>, HtsError> {
         let backend = self.clone();
         let url = url.to_owned();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = backend
                 .pool()
                 .get()
@@ -1374,7 +1375,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let cache_key_owned = cache_key.clone();
         let validate_cache = self.validate_code_response_cache().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             // Inner closure so we can capture the assembled response on every
             // success path (there are five `return ...` sites below) and write
             // it into `validate_cache` once after the work completes. Errors
@@ -2173,7 +2174,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         }
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let mut conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -6497,6 +6498,11 @@ fn populate_cache(
 ) -> Result<(), HtsError> {
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent callers
     // cannot both see an empty cache and then duplicate-write the expansion.
+    //
+    // `codes` computed for a request that has been dropped are not stored:
+    // the fill is shielded once it runs, so it must not start.
+    super::request_scope::check()?;
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -8013,10 +8019,16 @@ fn storage_err(e: rusqlite::Error) -> HtsError {
 /// Run `body` inside `BEGIN IMMEDIATE`, committing on `Ok` and rolling back
 /// on `Err`. The write lock is taken upfront so concurrent callers cannot
 /// both see an empty cache and then write the same expansion twice.
+///
+/// The transaction is shielded from the cancellation of its request, so it is
+/// not started for a request that has already been dropped: what that request
+/// computed so far may rest on an interrupted statement.
 fn with_immediate_txn<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, HtsError>,
 ) -> Result<T, HtsError> {
+    super::request_scope::check()?;
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE").map_err(storage_err)?;
     match body(conn) {
         Ok(value) => {
@@ -8823,6 +8835,7 @@ fn ensure_implicit_fts(conn: &Connection, url: &str) -> Result<(), HtsError> {
 
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent VUs don't
     // each rebuild the same 350K-row index independently (mirrors ensure_concepts_fts).
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -8910,6 +8923,7 @@ fn ensure_concepts_fts(conn: &Connection, system_id: &str) -> Result<(), HtsErro
 
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent background
     // tasks don't each build the same index independently.
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -9985,6 +9999,57 @@ mod tests {
             .await
             .unwrap();
         assert!(!bad.result);
+    }
+
+    /// The helpers behind `$validate-code` read a failed statement as "no
+    /// row", and the statements of a dropped request are interrupted. Whatever
+    /// such a request works out must not reach a cache later requests read.
+    #[test]
+    fn an_abandoned_request_fills_no_shared_cache() {
+        let backend = backend();
+        let conn = backend.pool().get().unwrap();
+        let lens = |b: &SqliteTerminologyBackend| {
+            [
+                b.vs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_content_cache().read().unwrap().len(),
+                b.cs_abstract_prop_cache.read().unwrap().len(),
+                b.cs_inactive_prop_cache.read().unwrap().len(),
+                b.cs_concept_abstract_cache.read().unwrap().len(),
+                b.cs_concept_inactive_cache.read().unwrap().len(),
+            ]
+        };
+        let ask = |url: &str| {
+            lookup_value_set_version(&backend, &conn, url);
+            cs_version_for_msg(&backend, &conn, url);
+            cs_content_for_url(&backend, &conn, url);
+            is_concept_abstract(&backend, &conn, url, "a");
+            is_concept_inactive(&backend, &conn, url, "a");
+        };
+
+        {
+            let _abandoned = super::super::request_scope::abandoned_for_test();
+            ask("http://example.org/cs");
+            assert_eq!(
+                lens(&backend),
+                [0; 7],
+                "an abandoned request stores nothing"
+            );
+
+            assert!(matches!(
+                populate_cache(&conn, "vs", &[]),
+                Err(HtsError::TooCostly(_))
+            ));
+            assert!(matches!(
+                with_immediate_txn(&conn, |_| Ok(())),
+                Err(HtsError::TooCostly(_))
+            ));
+            assert!(conn.is_autocommit(), "no fill was started");
+        }
+
+        ask("http://example.org/cs");
+        assert_eq!(lens(&backend), [1; 7], "a request that is awaited does");
+        with_immediate_txn(&conn, |_| Ok(())).expect("a fill runs again");
     }
 
     #[test]

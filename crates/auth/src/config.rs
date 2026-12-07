@@ -28,8 +28,12 @@ pub struct AuthConfig {
     pub expected_audience: Option<String>,
     /// JWT claim name used to extract the tenant ID.
     pub tenant_claim: String,
-    /// When true, an authenticated token without a usable tenant claim is
-    /// rejected (`403`) instead of falling back to `HFS_DEFAULT_TENANT`.
+    /// Refuses a token that carries no tenant claim
+    /// (`HFS_AUTH_REQUIRE_TENANT_CLAIM`, default `false`), instead of letting
+    /// the request fall back to the default tenant. A token whose resource
+    /// and operation scopes are all `system/` scopes is exempt
+    /// ([`ScopeSet::is_system_only`](crate::ScopeSet::is_system_only)).
+    /// The refusal is `401`.
     pub require_tenant_claim: bool,
     /// JWT claim carrying the SMART launch patient (`HFS_AUTH_PATIENT_CLAIM`,
     /// default `patient`).
@@ -275,9 +279,8 @@ impl AuthConfig {
             // would match a `""` key, which for the tenant claim reads every
             // token as claimless and serves every tenant from the default.
             tenant_claim: claim_name_from_env("HFS_AUTH_TENANT_CLAIM", "tenant_id"),
-            require_tenant_claim: env::var("HFS_AUTH_REQUIRE_TENANT_CLAIM")
-                .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-                .unwrap_or(false),
+            require_tenant_claim: switch_from_env("HFS_AUTH_REQUIRE_TENANT_CLAIM", false)
+                .unwrap_or(true),
             patient_claim: claim_name_from_env("HFS_AUTH_PATIENT_CLAIM", "patient"),
             encounter_claim: claim_name_from_env("HFS_AUTH_ENCOUNTER_CLAIM", "encounter"),
             fhir_user_claim: claim_name_from_env("HFS_AUTH_FHIR_USER_CLAIM", "fhirUser"),
@@ -338,13 +341,14 @@ impl AuthConfig {
     /// spelling, one message per variable.
     ///
     /// [`from_env`](Self::from_env) reads such a value as the protective
-    /// setting (authentication on, `Secure` cookie), so a server that skips
-    /// this check does not start open. A server should refuse to start when
-    /// the list is not empty.
+    /// setting (authentication on, `Secure` cookie, tenant claim required), so
+    /// a server that skips this check does not start open. A server should
+    /// refuse to start when the list is not empty.
     pub fn env_value_errors() -> Vec<String> {
         [
             ("HFS_AUTH_ENABLED", false),
             ("HFS_UI_LOGIN_COOKIE_SECURE", true),
+            ("HFS_AUTH_REQUIRE_TENANT_CLAIM", false),
         ]
         .into_iter()
         .filter_map(|(name, default)| switch_from_env(name, default).err())
@@ -544,6 +548,7 @@ mod tests {
         "HFS_AUTH_REDIS_URL",
         "HFS_AUTH_JTI_REVOCATION_TIMEOUT_MS",
         "HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL",
+        "HFS_AUTH_REQUIRE_TENANT_CLAIM",
         "HFS_SMART_TOKEN_ENDPOINT",
         "HFS_SMART_AUTHORIZE_ENDPOINT",
         "HFS_SMART_JWKS_URL",
@@ -577,20 +582,41 @@ mod tests {
             config.allowed_algorithms,
             vec!["RS256", "RS384", "ES256", "ES384"]
         );
+        assert!(!config.require_tenant_claim);
     }
 
+    /// The tenant-claim requirement is off unless switched on.
     #[test]
     fn test_from_env_require_tenant_claim() {
         let _guard = ENV_LOCK.lock().expect("env lock poisoned");
         clear_auth_env();
-        unsafe {
-            env::set_var("HFS_AUTH_REQUIRE_TENANT_CLAIM", "true");
+        assert!(!AuthConfig::from_env().require_tenant_claim);
+        assert!(!AuthConfig::default().require_tenant_claim);
+
+        for on in ["true", "TRUE", "1", "yes", "on", " true "] {
+            unsafe { env::set_var("HFS_AUTH_REQUIRE_TENANT_CLAIM", on) };
+            assert!(AuthConfig::from_env().require_tenant_claim, "{on:?}");
+            assert!(AuthConfig::env_value_errors().is_empty(), "{on:?}");
         }
-        assert!(AuthConfig::from_env().require_tenant_claim);
-        unsafe {
-            env::set_var("HFS_AUTH_REQUIRE_TENANT_CLAIM", "1");
+        for off in ["false", "0", "no", "off", "", "  "] {
+            unsafe { env::set_var("HFS_AUTH_REQUIRE_TENANT_CLAIM", off) };
+            assert!(!AuthConfig::from_env().require_tenant_claim, "{off:?}");
+            assert!(AuthConfig::env_value_errors().is_empty(), "{off:?}");
         }
-        assert!(AuthConfig::from_env().require_tenant_claim);
+        // An unrecognised value is reported, and reads as the protective
+        // setting for an embedder that skips the check.
+        for unknown in ["enabled", "tru", "2", "true false"] {
+            unsafe { env::set_var("HFS_AUTH_REQUIRE_TENANT_CLAIM", unknown) };
+            assert!(AuthConfig::from_env().require_tenant_claim, "{unknown:?}");
+            let errors = AuthConfig::env_value_errors();
+            assert_eq!(errors.len(), 1, "{unknown:?}: {errors:?}");
+            assert!(
+                errors[0].contains("HFS_AUTH_REQUIRE_TENANT_CLAIM"),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains(unknown), "{errors:?}");
+        }
+
         clear_auth_env();
     }
 
