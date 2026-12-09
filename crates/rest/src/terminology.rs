@@ -7,7 +7,17 @@
 
 use serde_json::Value;
 
+#[cfg(test)]
+pub(crate) use helios_terminology_client::server_error_from_body;
 pub use helios_terminology_client::{ExpandedCode, TerminologyError};
+
+/// Drops the process-wide terminology caches. Loopback test servers reuse
+/// ports inside the cache TTL, and the next test would otherwise be answered
+/// with the previous server's expansion.
+#[doc(hidden)]
+pub fn clear_shared_caches() {
+    helios_terminology_client::clear_caches();
+}
 
 /// Async HTTP client for FHIR terminology server operations used by search.
 #[derive(Clone)]
@@ -19,13 +29,17 @@ impl TerminologyServiceClient {
     /// Creates a new client targeting the given base URL.
     ///
     /// Trailing slashes are trimmed. Uses the shared client's REST-search
-    /// profile: 10s timeout, 2s connect, `no_proxy`.
+    /// profile: 10s timeout, 2s connect, `no_proxy`, and a 2xx body cap of
+    /// `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` (default 64 MiB; `0` is no limit).
     pub fn new(base_url: String) -> Self {
+        let mut options = helios_terminology_client::ClientOptions::rest_search();
+        options.max_response_bytes = helios_terminology_client::parse_max_response_bytes(
+            std::env::var("HFS_TERMINOLOGY_MAX_RESPONSE_BYTES")
+                .ok()
+                .as_deref(),
+        );
         Self {
-            inner: helios_terminology_client::TerminologyClient::new(
-                base_url,
-                helios_terminology_client::ClientOptions::rest_search(),
-            ),
+            inner: helios_terminology_client::TerminologyClient::new(base_url, options),
         }
     }
 

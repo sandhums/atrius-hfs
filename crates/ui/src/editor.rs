@@ -1355,11 +1355,8 @@ pub async fn expand(State(state): State<WebState>, Query(query): Query<ExpandQue
     let Some(base) = state.terminology.as_ref() else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    let client = helios_terminology_client::TerminologyClient::with_http(
-        terminology_client().clone(),
-        base,
-        None,
-    );
+    let client =
+        helios_terminology_client::TerminologyClient::with_http(terminology_client().clone(), base);
     let mut extra: Vec<(&str, &str)> = vec![("count", "25")];
     if !query.filter.is_empty() {
         extra.push(("filter", query.filter.as_str()));

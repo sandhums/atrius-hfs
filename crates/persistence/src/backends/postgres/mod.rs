@@ -104,5 +104,5 @@ pub use deadpool_postgres::Status as PoolStatus;
 pub use schema::SCHEMA_VERSION;
 pub use sof_views::StoredViewsReport;
 pub use subscription_outbox::PostgresSubscriptionOutbox;
-pub use tls::{PostgresSslMode, PostgresTlsSettings};
+pub use tls::{PostgresChannelBinding, PostgresSslMode, PostgresTlsSettings};
 pub use transaction::PostgresTransaction;
