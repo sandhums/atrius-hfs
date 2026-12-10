@@ -136,16 +136,29 @@ where
         "Processing update request"
     );
 
-    // Validate ID in body matches URL (if present)
-    if let Some(body_id) = resource.get("id").and_then(|v| v.as_str())
-        && body_id != id
-    {
-        return Err(RestError::BadRequest {
-            message: format!(
-                "Resource ID in body ({}) does not match URL ({})",
-                body_id, id
-            ),
-        });
+    match resource.get("id") {
+        None => {
+            return Err(RestError::MissingElement {
+                message: format!(
+                    "PUT {resource_type}/{id} requires the resource body to carry an id matching the URL; it has none"
+                ),
+            });
+        }
+        Some(body_id) => match body_id.as_str() {
+            None => {
+                return Err(RestError::InvalidElementValue {
+                    message: format!(
+                        "PUT {resource_type}/{id} requires the resource body id to be a string matching the URL"
+                    ),
+                });
+            }
+            Some(body_id) if body_id != id => {
+                return Err(RestError::BadRequest {
+                    message: format!("Resource ID in body ({body_id}) does not match URL ({id})"),
+                });
+            }
+            Some(_) => {}
+        },
     }
 
     // Check if If-Match is required
@@ -166,6 +179,15 @@ where
             &mut resource,
         )
         .await?;
+    super::subscription_activation::apply_to_update(
+        &state,
+        tenant.context(),
+        fhir_version,
+        &resource_type,
+        &id,
+        &mut resource,
+    )
+    .await;
 
     // #1014: an unknown ViewDefinition.resource is rejected on every write.
     super::sof::reject_unknown_view_definition_resource(&resource_type, &resource)?;
@@ -526,6 +548,13 @@ where
             &mut resource,
         )
         .await?;
+    super::subscription_activation::apply(
+        &state,
+        fhir_version,
+        &resource_type,
+        &mut resource,
+        None,
+    );
 
     // #1014: an unknown ViewDefinition.resource is rejected on every write.
     super::sof::reject_unknown_view_definition_resource(&resource_type, &resource)?;

@@ -48,6 +48,7 @@
 //! [`create_app`]: server::create_app
 
 mod allowed_hosts;
+mod api_token;
 pub mod backends;
 pub(crate) mod bcp13;
 pub(crate) mod bcp47;
