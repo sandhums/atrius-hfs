@@ -42,6 +42,7 @@ use crate::resolver::SchemaResolver;
 use crate::schema::FhirSchema;
 use indexmap::IndexMap;
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -87,8 +88,9 @@ impl SchemaSet {
 
 pub(super) struct WalkCtx<'a> {
     pub(super) resolver: &'a dyn SchemaResolver,
-    /// The resource (or Bundle) the walk started at — used for in-scope
-    /// `resolve()` slice discriminators (`contained` / Bundle entries).
+    /// The resource (or Bundle) the walk started at. In-scope `resolve()`
+    /// discriminators search its `contained` resources and, when it is a
+    /// Bundle, `entry.resource`.
     pub(super) root: &'a Value,
     /// Prefetched store resources for `resolve-ref` (relative `Type/id`).
     pub(super) resolution_resources: &'a [Value],
@@ -100,6 +102,13 @@ pub(super) struct WalkCtx<'a> {
     enforce_refers: bool,
     /// Package layers, then embedded core, for binding discriminators at mark time.
     pub(super) terminology: Option<Arc<crate::OfflineTerminology>>,
+    /// Set by a slice matcher that could not judge an item (a binding whose
+    /// value set the terminology source cannot judge, or a profile the
+    /// resolver does not know). The slicing pass clears it before each
+    /// item/slice test and reads it after.
+    pub(super) slice_undecided: Cell<bool>,
+    /// This walk is a [`conforms_to`] side walk.
+    side_walk: bool,
 }
 
 impl WalkCtx<'_> {
@@ -145,6 +154,8 @@ pub(super) fn validate(
                 })
             })
         }),
+        slice_undecided: Cell::new(false),
+        side_walk: false,
     };
 
     // Root schema-set: resourceType, then meta.profile claims, then
@@ -174,6 +185,52 @@ pub(super) fn validate(
         errors: ctx.errors,
         deferred: ctx.deferred,
     }
+}
+
+/// Does `data` validate against the profile `schema` (canonical `profile`)
+/// with no error? Used by `profile` slice matchers.
+///
+/// A side walk over `data`: its findings are discarded, and so are its
+/// deferred effects, so invariants and terminology bindings do not count.
+/// Inside a side walk the answer is `true` without a further walk (the type
+/// was checked by the caller): otherwise a profile that slices by a profile
+/// of its own type would walk a nested value once per enclosing level, twice
+/// over.
+pub(super) fn conforms_to(
+    ctx: &WalkCtx<'_>,
+    schema: Arc<FhirSchema>,
+    profile: &str,
+    data: &Value,
+) -> bool {
+    if ctx.side_walk {
+        return true;
+    }
+    let resource_type = data.get("resourceType").and_then(Value::as_str);
+    let mut side = WalkCtx {
+        resolver: ctx.resolver,
+        root: ctx.root,
+        resolution_resources: ctx.resolution_resources,
+        errors: Vec::new(),
+        deferred: Vec::new(),
+        path: PathTracker::new(resource_type.unwrap_or_default()),
+        check_extension_context: false,
+        enforce_refers: ctx.enforce_refers,
+        terminology: ctx.terminology.clone(),
+        slice_undecided: Cell::new(false),
+        side_walk: true,
+    };
+    let mut set = SchemaSet::new();
+    if let Some(resource_type) = resource_type
+        && let Some(base) = side.resolver.resolve(resource_type)
+    {
+        add_schemas_to_set(&mut side, &mut set, base, resource_type);
+    }
+    add_schemas_to_set(&mut side, &mut set, schema, profile);
+    validate_node(&mut side, &set, data);
+    !side
+        .errors
+        .iter()
+        .any(|error| error.severity == Severity::Error)
 }
 
 /// `meta.profile` entries, in document order.

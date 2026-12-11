@@ -232,6 +232,23 @@ impl CoreTerminology {
     }
 }
 
+/// ValueSet membership for binding slice discriminators.
+///
+/// `Some(true)` is in the set, `Some(false)` is definitely out, and `None`
+/// means this source cannot judge the value set. On `None` the engine does
+/// not pull the item into the slice, and does not hold the slice to its
+/// minimum either: a slice nothing can be sorted into is not a missing one.
+pub trait SliceTerminology: Send + Sync {
+    fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool>;
+}
+
+impl SliceTerminology for CoreTerminology {
+    fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool> {
+        CoreTerminology::member(self, value_set, coded)
+    }
+}
+
+/// Strips a `|version` suffix from a canonical URL (`…/administrative-gender|4.0.1`).
 fn strip_version(url: &str) -> &str {
     url.split('|').next().unwrap_or(url)
 }

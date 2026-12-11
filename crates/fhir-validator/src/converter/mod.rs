@@ -254,6 +254,34 @@ impl EdType {
     }
 }
 
+/// Conversion switches.
+#[derive(Debug, Clone, Copy)]
+pub struct ConvertOptions {
+    /// Emit `resolve()` discriminators as `resolve-ref` matchers. The engine
+    /// looks the target up in `contained`, Bundle entries and
+    /// `ValidationOptions::resolution_resources`. REST prefetches those
+    /// resources, so this defaults on. Pass `false` and the slice is left
+    /// dormant (no matcher, no `min`) instead of failing every instance whose
+    /// target the engine cannot see.
+    pub resolve_matchers: bool,
+    /// Emit required-binding `value`/`pattern` discriminators as `binding`
+    /// matchers. The engine expands the ValueSet through
+    /// `ValidationOptions::slice_terminology` or `slice_binding_version`.
+    /// REST supplies that terminology, so this defaults on. Pass `false` and
+    /// the slice is left dormant instead of failing every instance because
+    /// nothing can expand its ValueSet.
+    pub binding_matchers: bool,
+}
+
+impl Default for ConvertOptions {
+    fn default() -> Self {
+        Self {
+            resolve_matchers: true,
+            binding_matchers: true,
+        }
+    }
+}
+
 /// Most characters a conversion error detail or a conversion warning may
 /// have. Both can quote text from the StructureDefinition (an element id, a
 /// slice name, a value serde rejected), and callers log them.
@@ -269,13 +297,19 @@ fn bounded(mut message: String) -> String {
 }
 
 /// Convert a StructureDefinition (raw JSON, snapshot or differential) to a
-/// FHIR Schema.
+/// FHIR Schema, with default [`ConvertOptions`].
 ///
 /// The detail of a [`ConvertError::Malformed`] and every warning are at most
 /// [`MAX_MESSAGE_CHARS`] characters long (plus a `...` marker when cut),
 /// whatever the StructureDefinition contains.
 pub fn convert(sd: &Value) -> Result<Conversion, ConvertError> {
-    match convert_unbounded(sd) {
+    convert_with(sd, &ConvertOptions::default())
+}
+
+/// [`convert`] with explicit [`ConvertOptions`]. Messages are bounded the
+/// same way.
+pub fn convert_with(sd: &Value, options: &ConvertOptions) -> Result<Conversion, ConvertError> {
+    match convert_unbounded(sd, options) {
         Ok(mut conversion) => {
             conversion.warnings = conversion.warnings.into_iter().map(bounded).collect();
             Ok(conversion)
@@ -285,7 +319,7 @@ pub fn convert(sd: &Value) -> Result<Conversion, ConvertError> {
     }
 }
 
-fn convert_unbounded(sd: &Value) -> Result<Conversion, ConvertError> {
+fn convert_unbounded(sd: &Value, options: &ConvertOptions) -> Result<Conversion, ConvertError> {
     if sd.get("resourceType").and_then(Value::as_str) != Some("StructureDefinition") {
         return Err(ConvertError::NotAStructureDefinition);
     }
@@ -364,9 +398,15 @@ fn convert_unbounded(sd: &Value) -> Result<Conversion, ConvertError> {
         tree::apply(&mut root, &segments, ed, &mut warnings);
     }
 
-    let mut schema = tree::finalize(root, &mut warnings)
-        .map(|schema| *schema)
-        .unwrap_or_default();
+    let mut schema = tree::finalize(
+        root,
+        &mut tree::FinalizeCx {
+            warnings: &mut warnings,
+            options: *options,
+        },
+    )
+    .map(|schema| *schema)
+    .unwrap_or_default();
 
     // Extension applicability contexts (#363): element expressions only.
     let contexts: Vec<String> = sd

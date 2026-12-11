@@ -456,13 +456,21 @@ fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<
     }
 }
 
+/// What [`finalize`] carries down the tree: the warning sink and the
+/// conversion options that reach matcher building. One pointer-sized argument,
+/// so the stack-depth bound below is unaffected.
+pub(super) struct FinalizeCx<'a> {
+    pub warnings: &'a mut Vec<String>,
+    pub options: super::ConvertOptions,
+}
+
 /// Recursively turn a tree node into a schema, pruning empty nodes.
 ///
 /// The schema stays on the heap from the node to the returned box: a frame
 /// of this function is on the stack once per id segment and twice per slice
 /// segment, so [`MAX_ID_SEGMENTS`] bounds the stack only while a frame is
 /// small.
-pub(super) fn finalize(node: Node, warnings: &mut Vec<String>) -> Option<Box<FhirSchema>> {
+pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSchema>> {
     let Node {
         element_name: _,
         mut schema,
@@ -496,7 +504,7 @@ pub(super) fn finalize(node: Node, warnings: &mut Vec<String>) -> Option<Box<Fhi
             &discriminators,
             slicing_rules,
             slicing_ordered,
-            warnings,
+            cx,
         );
         if let Some(slicing) = slicing {
             schema.slicing = Some(slicing);
@@ -517,7 +525,7 @@ pub(super) fn finalize(node: Node, warnings: &mut Vec<String>) -> Option<Box<Fhi
             for (slice_name, slice) in std::mem::take(&mut child.slices) {
                 match &slice.extension_profile {
                     Some(profile) => {
-                        let mut entry = finalize(slice.node, warnings).unwrap_or_default();
+                        let mut entry = finalize(slice.node, cx).unwrap_or_default();
                         entry.url = Some(profile.clone());
                         entry.min = slice.min;
                         entry.max = slice.max;
@@ -533,7 +541,7 @@ pub(super) fn finalize(node: Node, warnings: &mut Vec<String>) -> Option<Box<Fhi
             }
             child.slices = remaining;
         }
-        if let Some(child_schema) = finalize(child, warnings) {
+        if let Some(child_schema) = finalize(child, cx) {
             elements.insert(name, Arc::from(child_schema));
         }
     }

@@ -29,7 +29,7 @@ All six standard [FHIR Terminology Service](http://hl7.org/fhir/terminology-serv
 | `$subsumes` | [CodeSystem/$subsumes](https://hl7.org/fhir/codesystem-operation-subsumes.html) | Test concept hierarchy (subsumes / subsumed-by / equivalent / not-subsumed) via recursive CTE - no runtime graph traversal |
 | `$expand` | [ValueSet/$expand](https://hl7.org/fhir/valueset-operation-expand.html) | Expand a ValueSet with lazy evaluation and materialized cache (computed once, cached across requests) |
 | `$translate` | [ConceptMap/$translate](https://hl7.org/fhir/conceptmap-operation-translate.html) | Translate a code using a ConceptMap |
-| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request and at most 50,000 `target` entries in the answer (more of either is 422 `too-costly`) |
+| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request and at most 50,000 `target` entries in the answer (more of either is 422 `too-costly`); at most 8 answers are built at once (see [`$closure` limits](#closure-limits)) |
 
 - [CRUD and search](https://hl7.org/fhir/http.html) for CodeSystem, ValueSet, and ConceptMap resources
 - [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request
@@ -433,7 +433,7 @@ Options:
 | `HTS_SERVER_PORT` | 9091 | Server port |
 | `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind. Any other address than loopback is logged as a warning at startup when `HTS_API_TOKEN` is not set: see [Network placement](#network-placement) |
 | `HTS_API_TOKEN` | (none) | Shared bearer token. When set, resource create, update and delete, `POST /import` and `POST /ui/hts/import` need `Authorization: Bearer <token>` and answer `401` without it; reads and read operations stay open. Unset or empty leaves every route open. See [API token](#api-token) |
-| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HTS_SERVER_HOST` is a loopback address, and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
+| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HTS_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included), and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
 | `HTS_STORAGE_BACKEND` | sqlite | Storage backend (`sqlite` or `postgres`) |
@@ -456,6 +456,10 @@ strings inside a `valueCoding` or `valueCodeableConcept`. Inline resources
 (`valueSet`, `tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a
 VCL implicit ValueSet `url` has its own limit (see
 [Expand a VCL expression](#expand-a-vcl-expression)).
+
+<a id="closure-limits"></a>A `ConceptMap/$closure` request may carry at most 1000 `concept` parameters, and its answer may hold at most 50,000 `target` entries over all code systems; more of either is refused with `422` and an OperationOutcome with code `too-costly`. The answer is kept as positions among the input codes and written once into the response buffer, rather than built as a JSON tree first.
+
+At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for its size or for a malformed body does not take a slot. These limits are fixed.
 
 Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,
 `zstd`) are decompressed transparently; unsupported encodings are rejected

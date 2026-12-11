@@ -1869,9 +1869,11 @@ fn mount_ui(
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
     // A tenant purge from the web UI also removes the tenant's SQL-on-FHIR
-    // export jobs and their output, held by the controller the app built.
+    // export jobs and their output, held by the controller the app built. The
+    // page shows the hook's error text, so a sink fault is a fixed sentence
+    // there; the controller logs the detail (#3640).
     helios_ui::register_tenant_purge_hook(Arc::new(|tenant: &str| {
-        helios_rest::export::purge_tenant_export_jobs(tenant).map_err(|e| e.to_string())
+        helios_rest::export::purge_tenant_export_jobs(tenant).map_err(|e| e.client_text())
     }));
     helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
     helios_ui::set_frame_ancestors(ui_frame_ancestors(
@@ -3971,6 +3973,9 @@ async fn build_bulk_submit(
         .with_decryption_keys(decryption_keys)
         .with_body_limits(cfg.max_manifest_bytes, cfg.max_encrypted_file_bytes)
         .with_encrypted_memory_budget(cfg.effective_encrypted_memory_budget_bytes())
+        .with_encrypted_memory_wait_timeout(std::time::Duration::from_secs(
+            cfg.encrypted_memory_wait_timeout_secs,
+        ))
         .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
             cfg.encrypted_file_fetch_timeout_secs,
         ))

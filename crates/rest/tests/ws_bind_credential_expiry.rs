@@ -8,7 +8,7 @@
 //! extensions.
 #![cfg(feature = "subscriptions")]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -40,21 +40,40 @@ fn credential_expired() -> Closed {
     Some((1008, "credential-expired".to_string()))
 }
 
-/// A principal whose token expires `expires_in` from now (already expired
-/// when negative).
-fn principal(expires_in: chrono::Duration) -> Principal {
+fn principal_at(expires_at: chrono::DateTime<Utc>) -> Principal {
     Principal {
         subject: "client-1".to_string(),
         issuer: "https://issuer.example".to_string(),
-        expires_at: Utc::now() + expires_in,
+        expires_at,
         ..Default::default()
     }
 }
 
+/// The upgrade's token expiry, read when the request arrives. [`ArmedExpiry::arm`]
+/// moves it, so work done before the bind (topic registration under a loaded
+/// suite) does not use up the lifetime the test is measuring.
+#[derive(Clone)]
+struct ArmedExpiry(Arc<Mutex<chrono::DateTime<Utc>>>);
+
+impl ArmedExpiry {
+    fn arm(&self, expires_in: chrono::Duration) {
+        *self.0.lock().expect("expiry") = Utc::now() + expires_in;
+    }
+}
+
 /// Serves the FHIR routes with a subscription engine on a loopback port. Every
-/// request carries `principal`, as it would behind the authentication
-/// middleware; `None` serves them as with authentication disabled.
-async fn serve(principal: Option<Principal>) -> (std::net::SocketAddr, Arc<SubscriptionEngine>) {
+/// request carries a principal whose token expires `expires_in` after the
+/// server starts (already expired when negative), as it would behind the
+/// authentication middleware; `None` serves them with authentication disabled.
+/// The returned clock is present when a principal is, and [`ArmedExpiry::arm`]
+/// moves that expiry.
+async fn serve(
+    expires_in: Option<chrono::Duration>,
+) -> (
+    std::net::SocketAddr,
+    Arc<SubscriptionEngine>,
+    Option<ArmedExpiry>,
+) {
     let backend = Arc::new(SqliteBackend::in_memory().expect("in-memory sqlite"));
     backend.init_schema().expect("init schema");
     let config = SubscriptionConfig {
@@ -68,8 +87,22 @@ async fn serve(principal: Option<Principal>) -> (std::net::SocketAddr, Arc<Subsc
     let state = AppState::new(backend, ServerConfig::for_testing())
         .with_subscription_engine(Arc::clone(&engine));
     let app = helios_rest::routing::fhir_routes::create_routes(state);
-    let app = match principal {
-        Some(principal) => app.layer(axum::Extension(principal)),
+    let expiry =
+        expires_in.map(|expires_in| ArmedExpiry(Arc::new(Mutex::new(Utc::now() + expires_in))));
+    let app = match &expiry {
+        Some(expiry) => {
+            let expires_at = Arc::clone(&expiry.0);
+            app.layer(axum::middleware::from_fn(
+                move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+                    let expires_at = Arc::clone(&expires_at);
+                    async move {
+                        let expires_at = *expires_at.lock().expect("expiry");
+                        request.extensions_mut().insert(principal_at(expires_at));
+                        next.run(request).await
+                    }
+                },
+            ))
+        }
         None => app,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -79,7 +112,7 @@ async fn serve(principal: Option<Principal>) -> (std::net::SocketAddr, Arc<Subsc
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    (addr, engine)
+    (addr, engine, expiry)
 }
 
 async fn connect(addr: std::net::SocketAddr) -> Client {
@@ -215,8 +248,12 @@ async fn no_client_is_bound(engine: &SubscriptionEngine) {
 
 #[tokio::test]
 async fn a_bound_stream_is_closed_when_its_token_expires() {
-    let (addr, engine) = serve(Some(principal(chrono::Duration::seconds(2)))).await;
+    let (addr, engine, expiry) = serve(Some(chrono::Duration::seconds(2))).await;
     let token = binding_token(&engine).await;
+    // The two seconds start at the upgrade, after topic registration.
+    expiry
+        .expect("the principal has an expiry")
+        .arm(chrono::Duration::seconds(5));
     let mut socket = connect(addr).await;
 
     bind(&mut socket, &token).await;
@@ -240,7 +277,7 @@ async fn a_bound_stream_is_closed_when_its_token_expires() {
 
 #[tokio::test]
 async fn a_bind_with_an_expired_token_is_refused() {
-    let (addr, engine) = serve(Some(principal(chrono::Duration::seconds(-1)))).await;
+    let (addr, engine, _) = serve(Some(chrono::Duration::seconds(-1))).await;
     let token = binding_token(&engine).await;
     let mut socket = connect(addr).await;
 
@@ -267,8 +304,8 @@ async fn a_bind_with_an_expired_token_is_refused() {
 
 #[tokio::test]
 async fn a_stream_stays_open_while_its_token_is_valid_or_there_is_none() {
-    for principal in [Some(principal(chrono::Duration::hours(1))), None] {
-        let (addr, engine) = serve(principal).await;
+    for expires_in in [Some(chrono::Duration::hours(1)), None] {
+        let (addr, engine, _) = serve(expires_in).await;
         let token = binding_token(&engine).await;
         let mut socket = connect(addr).await;
 

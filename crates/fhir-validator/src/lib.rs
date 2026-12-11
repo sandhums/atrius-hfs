@@ -59,8 +59,14 @@
 //!   ValueSet canonical
 //!   expands against `ValidationOptions::slice_terminology` (package layers,
 //!   then core). With only `slice_binding_version` set, the walk uses that
-//!   version's embedded core pack. A slice whose ValueSet no layer can expand
-//!   does not enforce `min` (a short count proves nothing); `max` still applies.
+//!   version's embedded core pack. A slice whose ValueSet no layer can expand,
+//!   or that a terminology source cannot judge for an item, does not enforce
+//!   `min` (a short count proves nothing); `max` still applies. A choice key
+//!   names the type (`valueQuantity` is a Quantity whatever it carries). A
+//!   profile the resolver does not know leaves the slice undecided the same
+//!   way, and a constraining profile slice matches only a resource that
+//!   validates against that profile. `ConvertOptions` defaults both
+//!   `resolve_matchers` and `binding_matchers` on.
 //!   HFS write/`$validate` passes the request
 //!   version's offline terminology. Mixed-kind discriminator sets AND as
 //!   `type: "all"`. `resolve()` is in-scope plus optional store prefetch.
@@ -118,4 +124,4 @@ pub use packages::{
 };
 pub use resolver::{CompositeResolver, SchemaRegistry, SchemaResolver, strip_canonical_version};
 pub use schema::{Binding, Constraint, FhirSchema, Match, Slice, Slicing};
-pub use terminology::{CoreTerminology, core_terminology};
+pub use terminology::{CoreTerminology, SliceTerminology, core_terminology};

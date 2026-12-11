@@ -297,7 +297,20 @@ impl FhirPathConstraintEvaluator {
         if let Some(ast) = self.cache().get(expression) {
             return Ok(ast);
         }
-        match helios_fhirpath::parse_expression(expression) {
+        // dom-3 and the other long core invariants are parsed by a recursive
+        // descent that does not fit the stack still in use under a debug
+        // build (the HTTP handler is on it). The parse runs on its own stack;
+        // the AST cache means it happens once per expression.
+        let parsed = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("fhirpath-parse".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || helios_fhirpath::parse_expression(expression))
+                .expect("fhirpath parse")
+                .join()
+                .expect("fhirpath parse")
+        });
+        match parsed {
             Ok(ast) => {
                 let ast = Arc::new(ast);
                 self.cache().insert(expression, Arc::clone(&ast));

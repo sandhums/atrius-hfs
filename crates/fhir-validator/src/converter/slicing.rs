@@ -61,7 +61,7 @@
 //!   it can match only if the parent can.
 
 use super::EdDiscriminator;
-use super::tree::{Node, SliceNode, capitalize, finalize};
+use super::tree::{FinalizeCx, Node, SliceNode, capitalize, finalize};
 use crate::schema::{Match, Slice, Slicing};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
@@ -104,10 +104,10 @@ pub(super) fn build_slicing(
     discriminators: &[EdDiscriminator],
     rules: Option<String>,
     ordered: Option<bool>,
-    warnings: &mut Vec<String>,
+    cx: &mut FinalizeCx<'_>,
 ) -> Option<Slicing> {
     let is_ordered = ordered == Some(true);
-    let positions = position_ranges_for(&slices, discriminators, warnings);
+    let positions = position_ranges_for(&slices, discriminators, cx.warnings);
 
     // Pass 1: each slice's own matcher. Whether a slice can match may depend
     // on its reslice parent, so `min` is decided only once all are built.
@@ -128,6 +128,7 @@ pub(super) fn build_slicing(
             discriminators,
             reslice.is_some(),
             positions.get(&name).copied(),
+            cx.options,
         );
         pending.insert(
             name,
@@ -161,7 +162,7 @@ pub(super) fn build_slicing(
         } = slice;
 
         if !matchable {
-            warnings.push(match &reslice {
+            cx.warnings.push(match &reslice {
                 Some(parent) => format!(
                     "slice '{name}': reslice of '{parent}', which has no match to build on; \
                      slice kept without min"
@@ -177,7 +178,7 @@ pub(super) fn build_slicing(
             });
         }
 
-        let schema = finalize(node, warnings);
+        let schema = finalize(node, cx);
         out.insert(
             name,
             Slice {
@@ -385,6 +386,7 @@ fn build_match(
     node: &super::tree::Node,
     discriminators: &[EdDiscriminator],
     position: Option<PositionRange>,
+    options: super::ConvertOptions,
 ) -> Option<Match> {
     if discriminators.is_empty() {
         return None;
@@ -392,7 +394,14 @@ fn build_match(
 
     let mut parsed: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::with_capacity(discriminators.len());
     for disc in discriminators {
-        parsed.push((disc, parse_disc_path(&disc.path)?));
+        let segs = parse_disc_path(&disc.path)?;
+        // A `resolve()` the caller did not ask for cannot be judged here.
+        // The whole slice stays dormant (no matcher, no `min`) rather than
+        // failing every instance whose target is out of view.
+        if !options.resolve_matchers && segs.iter().any(|s| matches!(s, DSeg::Resolve)) {
+            return None;
+        }
+        parsed.push((disc, segs));
     }
 
     // Each discriminator becomes one part and the parts AND together (FHIR: the
@@ -406,7 +415,9 @@ fn build_match(
     for (disc, segs) in parsed {
         match disc.type_.as_str() {
             "position" => position_group.push((disc, segs)),
-            "value" | "pattern" if is_distinguished_by_binding(node, &segs) => {
+            "value" | "pattern"
+                if options.binding_matchers && is_distinguished_by_binding(node, &segs) =>
+            {
                 binding_group.push((disc, segs))
             }
             "value" | "pattern" => pattern_group.push((disc, segs)),
@@ -460,6 +471,7 @@ fn build_slice_match(
     discriminators: &[EdDiscriminator],
     is_reslice: bool,
     position: Option<PositionRange>,
+    options: super::ConvertOptions,
 ) -> Option<Match> {
     if is_reslice && discriminators.iter().any(|d| d.type_ == "position") {
         let own: Vec<EdDiscriminator> = discriminators
@@ -467,9 +479,9 @@ fn build_slice_match(
             .filter(|d| d.type_ != "position")
             .cloned()
             .collect();
-        return build_match(node, &own, position);
+        return build_match(node, &own, position, options);
     }
-    build_match(node, discriminators, position)
+    build_match(node, discriminators, position, options)
 }
 
 /// The half-open index range `[from, to)` a `position` slice covers in the
@@ -705,8 +717,10 @@ fn any_of(mut candidates: Vec<String>) -> Value {
 }
 
 /// Data types the engine cannot recognise from an instance's JSON shape.
-/// `type` matching infers a type from the value (`system` + `code` is a Coding,
-/// `resourceType` names a resource, ...), so a `type` match on one of these
+/// A choice key names the type (`valueQuantity` is a Quantity). Where no key
+/// does, `type` matching infers one (`resourceType` names a resource, a
+/// numeric `value` or a `unit` is a Quantity, and only then is `system` +
+/// `code` a Coding), so a `type` match on one of these
 /// could never hold. Anything not listed, including every resource, is left to
 /// the engine as before.
 const TYPES_NOT_INFERABLE_FROM_JSON: &[&str] = &[

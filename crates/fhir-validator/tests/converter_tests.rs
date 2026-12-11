@@ -1717,9 +1717,11 @@ fn a_resolved_profile_slice_follows_the_resolved_resource() {
         observation_error_kinds_resolving(&sd, &resource, vec![claims]),
         Vec::<String>::new()
     );
+    // The profile is not loaded, so the plain Patient is neither in the
+    // slice nor known to be outside it: `min` is not enforced.
     assert_eq!(
         observation_error_kinds_resolving(&sd, &resource, vec![plain]),
-        vec!["slice-cardinality".to_string()]
+        Vec::<String>::new()
     );
 }
 

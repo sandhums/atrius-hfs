@@ -2522,6 +2522,7 @@ mod conditional_entries {
         let before = patient_count(&backend).await;
 
         let mut put = put_entry("Patient/fresh", "Created");
+        put["resource"]["id"] = json!("fresh");
         put["request"]["ifNoneMatch"] = json!("*");
         let body = post_batch(&server, transaction(vec![put])).await;
 
@@ -2542,6 +2543,7 @@ mod conditional_entries {
         let before = patient_count(&backend).await;
 
         let mut put = put_entry("Patient/p1", "Overwritten");
+        put["resource"]["id"] = json!("p1");
         put["request"]["ifNoneMatch"] = json!("*");
         let response = post_bundle(&server, transaction(vec![sibling_post(), put])).await;
 

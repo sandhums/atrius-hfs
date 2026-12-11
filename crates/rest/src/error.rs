@@ -837,10 +837,9 @@ impl RestError {
     }
 }
 
-/// The reason of a `403` rendered from a [`RestError::Forbidden`], placed in
-/// the response extensions.
-#[derive(Debug, Clone)]
-pub(crate) struct ForbiddenReason(pub(crate) String);
+// The reason of a `403` rendered from a `RestError::Forbidden`, placed in
+// the response extensions.
+pub(crate) use helios_audit::ForbiddenReason;
 
 impl IntoResponse for RestError {
     fn into_response(self) -> Response {
@@ -865,7 +864,7 @@ impl IntoResponse for RestError {
         }
 
         // A refusal carries its reason in the response extensions, where the
-        // authorization layer reads it for the denial's AuditEvent.
+        // audit and authorization layers read it for the denial's AuditEvent.
         if let RestError::Forbidden { message } = &self {
             let mut response = (status, Json(operation_outcome)).into_response();
             response
