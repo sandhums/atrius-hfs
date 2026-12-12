@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,10 @@ use tokio::sync::Semaphore;
 
 use helios_fhir::FhirVersion;
 
-use super::tls::{self, PostgresChannelBinding, PostgresSslMode, PostgresTlsSettings};
+use super::tls::{
+    self, PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
+    PostgresTlsVersion,
+};
 use crate::core::{Backend, BackendCapability, BackendKind};
 use crate::error::{BackendError, StorageResult};
 use crate::search::{
@@ -103,18 +105,19 @@ fn fresh_overlay_registry(
         .flatten()
 }
 
-/// A cheap summary of a tenant's live `SearchParameter` rows (#1897).
+/// A cheap summary of a tenant's `SearchParameter` rows (#1897): the tenant's
+/// row of `search_parameter_epoch` (schema v58).
 ///
-/// Every mutation of a live row moves it: a create or update bumps the newest
-/// `last_updated`, a delete lowers the live count (or, for the newest row,
-/// the maximum). Only a delete paired with a create whose timestamp does not
-/// exceed the previous maximum — clock skew between HFS processes within one
-/// write — leaves both unchanged, and the TTL refresh bounds that case as it
-/// does every other backend's cache.
+/// Database triggers on `resources` bump `epoch` in the same transaction as
+/// every insert, update, delete or truncate that touches a `SearchParameter`
+/// row, whoever the writer is, so a reader sees the new epoch exactly when it
+/// sees the changed row. `row_version` is the row's `xmin`, so even a row
+/// deleted and re-created at a lower epoch reads as a change. A tenant with no
+/// row reads as `(0, None)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OverlayFingerprint {
-    live: i64,
-    newest: Option<DateTime<Utc>>,
+    epoch: i64,
+    row_version: Option<i64>,
 }
 
 /// PostgreSQL backend for FHIR resource storage.
@@ -220,6 +223,23 @@ pub struct PostgresConfig {
     /// SCRAM channel binding (`channel_binding`). See [`tls`] for the modes.
     #[serde(default)]
     pub channel_binding: PostgresChannelBinding,
+
+    /// `sslcrl`: a PEM file of certificate revocation lists, checked when
+    /// [`Self::ssl_mode`] verifies the server certificate.
+    #[serde(default)]
+    pub ssl_crl: Option<PathBuf>,
+
+    /// How the TLS handshake starts (`sslnegotiation`).
+    #[serde(default)]
+    pub ssl_negotiation: PostgresSslNegotiation,
+
+    /// `ssl_min_protocol_version`.
+    #[serde(default)]
+    pub ssl_min_protocol_version: Option<PostgresTlsVersion>,
+
+    /// `ssl_max_protocol_version`.
+    #[serde(default)]
+    pub ssl_max_protocol_version: Option<PostgresTlsVersion>,
 
     /// Maximum number of connections in the pool.
     #[serde(default = "default_max_connections")]
@@ -332,6 +352,8 @@ const SSL_ROOT_CERT_ENV: &str = "HFS_PG_SSL_ROOT_CERT";
 const SSL_CERT_ENV: &str = "HFS_PG_SSL_CERT";
 /// `HFS_PG_SSL_KEY`: `sslkey` when the URL does not set one.
 const SSL_KEY_ENV: &str = "HFS_PG_SSL_KEY";
+/// `HFS_PG_SSL_CRL`: `sslcrl` when the URL does not set one.
+const SSL_CRL_ENV: &str = "HFS_PG_SSL_CRL";
 /// `HFS_PG_CHANNEL_BINDING`: the minimum `channel_binding` for every
 /// PostgreSQL connection HFS opens. It raises a weaker `channel_binding` on a
 /// connection URL and never lowers a stronger one.
@@ -633,6 +655,10 @@ impl Debug for PostgresConfig {
             ssl_cert,
             ssl_key,
             channel_binding,
+            ssl_crl,
+            ssl_negotiation,
+            ssl_min_protocol_version,
+            ssl_max_protocol_version,
             max_connections,
             limit_pool_to_server,
             connect_timeout_secs,
@@ -655,6 +681,10 @@ impl Debug for PostgresConfig {
             .field("ssl_cert", ssl_cert)
             .field("ssl_key", ssl_key)
             .field("channel_binding", channel_binding)
+            .field("ssl_crl", ssl_crl)
+            .field("ssl_negotiation", ssl_negotiation)
+            .field("ssl_min_protocol_version", ssl_min_protocol_version)
+            .field("ssl_max_protocol_version", ssl_max_protocol_version)
             .field("max_connections", max_connections)
             .field("limit_pool_to_server", limit_pool_to_server)
             .field("connect_timeout_secs", connect_timeout_secs)
@@ -685,6 +715,10 @@ impl Default for PostgresConfig {
             ssl_cert: None,
             ssl_key: None,
             channel_binding: PostgresChannelBinding::default(),
+            ssl_crl: None,
+            ssl_negotiation: PostgresSslNegotiation::default(),
+            ssl_min_protocol_version: None,
+            ssl_max_protocol_version: None,
             max_connections: default_max_connections(),
             limit_pool_to_server: false,
             connect_timeout_secs: default_connect_timeout_secs(),
@@ -751,8 +785,9 @@ impl PostgresConfig {
     /// Sets the TLS fields from a URL's parameters (`url`, with the URL's
     /// source name) and the `HFS_PG_SSL_*` variables: `HFS_PG_SSL_MODE` is a
     /// minimum (see [`resolve_ssl_mode`]), as is `HFS_PG_CHANNEL_BINDING` (see
-    /// [`resolve_channel_binding`]); the certificate paths on the URL win over
-    /// the variables.
+    /// [`resolve_channel_binding`]); the certificate and revocation list paths
+    /// on the URL win over the variables. `sslnegotiation` and the protocol
+    /// versions come from the URL alone.
     fn apply_tls(&mut self, url: Option<(&tls::UrlTlsParams, &str)>) -> StorageResult<()> {
         let env_mode = std::env::var(SSL_MODE_ENV).ok();
         self.ssl_mode = resolve_ssl_mode(
@@ -769,6 +804,12 @@ impl PostgresConfig {
         self.ssl_key = params
             .and_then(|p| p.key.clone())
             .or_else(|| env_path(SSL_KEY_ENV).map(PathBuf::from));
+        self.ssl_crl = params
+            .and_then(|p| p.crl.clone())
+            .or_else(|| env_path(SSL_CRL_ENV).map(PathBuf::from));
+        self.ssl_negotiation = params.and_then(|p| p.negotiation).unwrap_or_default();
+        self.ssl_min_protocol_version = params.and_then(|p| p.min_protocol_version);
+        self.ssl_max_protocol_version = params.and_then(|p| p.max_protocol_version);
         let env_channel_binding = std::env::var(CHANNEL_BINDING_ENV).ok();
         self.channel_binding = resolve_channel_binding(
             url.and_then(|(params, source)| params.channel_binding.map(|mode| (mode, source))),
@@ -785,6 +826,10 @@ impl PostgresConfig {
             cert: self.ssl_cert.clone(),
             key: self.ssl_key.clone(),
             channel_binding: self.channel_binding,
+            crl: self.ssl_crl.clone(),
+            negotiation: self.ssl_negotiation,
+            min_protocol_version: self.ssl_min_protocol_version,
+            max_protocol_version: self.ssl_max_protocol_version,
         }
     }
 
@@ -1550,20 +1595,20 @@ impl PostgresBackend {
         Ok(count)
     }
 
-    /// The statement a write runs to validate its cached overlay (#1897):
-    /// the tenant's live `SearchParameter` count and newest `last_updated`.
-    /// Both come from `idx_resources_search (tenant_id, resource_type,
-    /// last_updated DESC, id) WHERE is_deleted = FALSE`, so this is an
-    /// index-only scan of the tenant's ~1,400 seeded entries, not a read and
-    /// decode of their ~1.5 MB of JSONB.
+    /// The statement a write runs to validate its cached overlay (#1897): the
+    /// tenant's SearchParameter epoch, one primary-key lookup of
+    /// `search_parameter_epoch` (see [`OverlayFingerprint`]).
     ///
-    /// `#[doc(hidden)] pub` only so the integration tests can `EXPLAIN` the
-    /// exact statement and pin that plan.
+    /// It replaced `COUNT(*), MAX(last_updated)` over the tenant's live
+    /// `SearchParameter` rows, which on a database autovacuum had not yet
+    /// visited read every one of the ~1,400 seeded rows from the heap: 2.1 ms
+    /// a call, two thirds of all statement time in the CRUD benchmark.
+    ///
+    /// `#[doc(hidden)] pub` only so the integration tests can run and
+    /// `EXPLAIN` the exact statement.
     #[doc(hidden)]
-    pub const OVERLAY_FINGERPRINT_SQL: &'static str = "SELECT COUNT(*)::bigint, MAX(last_updated) \
-         FROM resources \
-         WHERE tenant_id = $1 AND resource_type = 'SearchParameter' \
-           AND is_deleted = FALSE";
+    pub const OVERLAY_FINGERPRINT_SQL: &'static str =
+        "SELECT epoch, xmin::text::bigint FROM search_parameter_epoch WHERE tenant_id = $1";
 
     async fn overlay_fingerprint<C>(
         &self,
@@ -1573,20 +1618,33 @@ impl PostgresBackend {
     where
         C: GenericClient + Sync + ?Sized,
     {
-        let row = client
-            .query_one(Self::OVERLAY_FINGERPRINT_SQL, &[&tenant_id])
+        let failed = |e: tokio_postgres::Error| {
+            crate::error::StorageError::Backend(BackendError::Internal {
+                backend_name: "postgres".to_string(),
+                message: format!("Failed to fingerprint tenant SearchParameters: {e}"),
+                source: None,
+            })
+        };
+        // Fixed text and a primary-key lookup: the prepared-statement cache's
+        // own rules (see `cached.rs`), and one round trip instead of two.
+        let statement = client
+            .prepare_cached(Self::OVERLAY_FINGERPRINT_SQL)
             .await
-            .map_err(|e| {
-                crate::error::StorageError::Backend(BackendError::Internal {
-                    backend_name: "postgres".to_string(),
-                    message: format!("Failed to fingerprint tenant SearchParameters: {e}"),
-                    source: None,
-                })
-            })?;
-        Ok(OverlayFingerprint {
-            live: row.get(0),
-            newest: row.get(1),
-        })
+            .map_err(failed)?;
+        let row = client
+            .query_opt(&statement, &[&tenant_id])
+            .await
+            .map_err(failed)?;
+        Ok(row.map_or(
+            OverlayFingerprint {
+                epoch: 0,
+                row_version: None,
+            },
+            |row| OverlayFingerprint {
+                epoch: row.get(0),
+                row_version: row.get(1),
+            },
+        ))
     }
 
     /// Reads the tenant's stored overlay on the caller's connection: every
@@ -1673,14 +1731,16 @@ impl PostgresBackend {
     /// bulk-submit writers), and a purge removes the row, so two reads that
     /// return the same fingerprint saw the same set of definitions — which is
     /// what lets [`Self::authoritative_extractor`] reuse a registry it built
-    /// earlier instead of decoding every stored definition again. Stricter
-    /// than [`Self::OVERLAY_FINGERPRINT_SQL`] (which only a write's TTL path
-    /// relies on): a delete paired with a create that does not move the
-    /// newest `last_updated` still changes the digest. The epoch form of the
-    /// timestamp keeps the text independent of the session's
-    /// `DateStyle`/`TimeZone`. One index-range read of the tenant's
-    /// SearchParameter rows (a few hundred microseconds for the ~1,400 `hfs`
-    /// seeds) in place of transferring and decoding ~1.5 MB of JSONB.
+    /// earlier instead of decoding every stored definition again. Unlike
+    /// [`Self::OVERLAY_FINGERPRINT_SQL`] it is derived from the rows
+    /// themselves, so it does not depend on the epoch triggers having fired;
+    /// in turn it misses a raw `UPDATE` of a body that leaves `version_id`
+    /// and `last_updated` alone, which the epoch probe sees. Reading
+    /// `last_updated` as `extract(epoch ...)` keeps the text independent of
+    /// the session's `DateStyle`/`TimeZone`. One index-range read of the
+    /// tenant's SearchParameter rows (a few hundred microseconds for the
+    /// ~1,400 `hfs` seeds) in place of transferring and decoding ~1.5 MB of
+    /// JSONB.
     const STORED_SEARCH_PARAMETER_FINGERPRINT_SQL: &'static str = "\
         SELECT count(*)::bigint, \
                md5(string_agg(id || '@' || version_id || '@' \
@@ -1775,8 +1835,8 @@ impl PostgresBackend {
     /// it (#1897). Before this, every indexed write ran the authoritative
     /// read: one query and one JSONB decode per stored SearchParameter (1,372
     /// seeded, ~1.5 MB) per call, 93% of the database's time in the benchmark
-    /// crud suite at 24.8 ms a call. Now it fingerprints the tenant's live
-    /// `SearchParameter` rows with one index-only probe
+    /// crud suite at 24.8 ms a call. Now it fingerprints the tenant's
+    /// `SearchParameter` rows with one primary-key read of their epoch
     /// ([`Self::OVERLAY_FINGERPRINT_SQL`]) on the same guarded connection, so
     /// a SearchParameter committed by another HFS process is still seen by the
     /// next write here, and only a changed fingerprint pays the full read,
@@ -2253,8 +2313,8 @@ mod tests {
     fn overlay(validated_at: Option<std::time::Instant>) -> StoredOverlay {
         StoredOverlay {
             fingerprint: Some(OverlayFingerprint {
-                live: 1,
-                newest: None,
+                epoch: 1,
+                row_version: None,
             }),
             definitions: Vec::new(),
             registry: Some(Arc::new(RwLock::new(SearchParameterRegistry::new()))),
@@ -2459,6 +2519,39 @@ mod tests {
         let tls = cfg.tls_settings();
         assert_eq!(tls.mode, PostgresSslMode::VerifyFull);
         assert_eq!(tls.root_cert.as_deref(), Some("/etc/pg/ca.pem"));
+    }
+
+    #[test]
+    fn reads_the_other_tls_parameters_from_the_query_string() {
+        let cfg = PostgresBackend::parse_connection_string(
+            "postgres://u:p@h/db?sslmode=verify-ca&sslcrl=/crl.pem&sslnegotiation=direct\
+             &ssl_min_protocol_version=TLSv1.2&ssl_max_protocol_version=TLSv1.3",
+        )
+        .unwrap();
+        assert_eq!(cfg.dbname, "db");
+        let tls = cfg.tls_settings();
+        assert_eq!(tls.crl, Some(PathBuf::from("/crl.pem")));
+        assert_eq!(tls.negotiation, PostgresSslNegotiation::Direct);
+        assert_eq!(tls.min_protocol_version, Some(PostgresTlsVersion::Tls12));
+        assert_eq!(tls.max_protocol_version, Some(PostgresTlsVersion::Tls13));
+    }
+
+    #[test]
+    fn refuses_an_unsupported_ssl_parameter_naming_the_variable() {
+        let Err(err) = PostgresBackend::parse_connection_string_from(
+            "postgres://u:p@h/db?sslmode=require&sslpassword=s3cret",
+            "HFS_AUDIT_DATABASE_URL",
+        ) else {
+            panic!("an unsupported ssl parameter is refused, not ignored");
+        };
+        let text = err.to_string();
+        assert!(
+            text.starts_with(
+                "invalid postgres configuration: HFS_AUDIT_DATABASE_URL: sslpassword is not"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("s3cret"), "{text}");
     }
 
     #[test]

@@ -141,7 +141,7 @@ use helios_persistence::core::{
     BulkExportJobStore, BulkSubmitJobStore, CountBasis, ExportStatus, ResourceCountDelta,
     ResourceStorage, WriteMarker, bucket_floor,
 };
-use helios_persistence::error::StorageResult;
+use helios_persistence::error::{BackendError, StorageError, StorageResult};
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
@@ -1028,6 +1028,16 @@ async fn timed_probe<T>(
         Ok(Ok(value)) => {
             dashboard_metrics::record_storage_query(query, elapsed, true);
             Some(value)
+        }
+        // A busy connection pool: the next refresh asks again.
+        Ok(Err(StorageError::Backend(BackendError::PoolExhausted { .. }))) => {
+            dashboard_metrics::record_storage_query(query, elapsed, false);
+            debug!(
+                tenant = %tenant,
+                probe = what,
+                "dashboard reconcile: connection pool busy; keeping the previous value"
+            );
+            None
         }
         Ok(Err(error)) => {
             dashboard_metrics::record_storage_query(query, elapsed, false);
@@ -2355,7 +2365,7 @@ where
 
 /// Aborts the task it holds when dropped, so aborting the supervisor also
 /// stops the worker it awaits.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -2364,7 +2374,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// The text of a panic payload.
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {

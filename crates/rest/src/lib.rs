@@ -115,7 +115,7 @@
 //! |----------|---------|-------------|
 //! | `HFS_SERVER_PORT` | 8080 | Server port |
 //! | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
-//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
+//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 //! | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; measured after decompression for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds); `/ui` routes answer within it plus 5 seconds |
@@ -170,6 +170,8 @@ pub mod middleware;
 pub mod patient_compartment;
 pub(crate) mod public_url;
 pub(crate) mod rate_limit;
+pub(crate) mod reference_integrity;
+mod response_body;
 pub mod responses;
 pub mod routing;
 pub mod state;
@@ -220,7 +222,9 @@ pub(crate) mod test_support {
 pub use audit::{record_cross_origin_refusal, record_suppressed_cross_origin_refusals};
 pub use config::{MultitenancyConfig, ServerConfig, StorageBackendMode, TenantRoutingMode};
 pub use error::{RestError, RestResult};
-pub use middleware::auth::AuthMiddlewareState;
+pub use middleware::auth::{
+    AuthMiddlewareState, flush_failed_auth_summaries, spawn_failed_auth_summary_flush,
+};
 pub use state::{AppState, WriteObservability};
 pub use tenant::{ResolvedTenant, TenantResolver, TenantSource};
 
@@ -373,11 +377,16 @@ pub struct OperationsBundle {
 
 /// The bulk-submit job store, input fetcher, output store, and download
 /// authorizer, wired into [`AppState`] by [`create_app_with_auth_and_bulk_export`].
+///
+/// A bundle without a fetcher is the one a server with bulk submit disabled
+/// builds: only its output store is wired, so a tenant purge deletes the
+/// status files left from when bulk submit was enabled (#3673).
 pub struct BulkSubmitBundle {
     /// Job-state store (claim + worker storage + ingestion engine + lifecycle).
     pub jobs: Arc<dyn helios_persistence::core::BulkSubmitJobStore>,
-    /// Remote input fetcher (manifest + NDJSON retrieval).
-    pub fetcher: Arc<dyn helios_persistence::core::SubmitInputFetcher>,
+    /// Remote input fetcher (manifest + NDJSON retrieval). `None` when bulk
+    /// submit is disabled.
+    pub fetcher: Option<Arc<dyn helios_persistence::core::SubmitInputFetcher>>,
     /// Output store for status-manifest artifacts.
     pub output: Arc<dyn helios_persistence::core::ExportOutputStore>,
     /// Download authorizer (reuses the export file-auth trait).
@@ -676,7 +685,10 @@ where
                     .as_ref()
                     .filter(|_| config.bulk_export.enabled)
                     .map(|b| Arc::clone(&b.jobs)),
-                bulk_submit.as_ref().map(|b| Arc::clone(&b.jobs)),
+                bulk_submit
+                    .as_ref()
+                    .filter(|b| b.fetcher.is_some())
+                    .map(|b| Arc::clone(&b.jobs)),
             )
             .with_reindex(ops_reindex.clone()),
     );
@@ -889,7 +901,13 @@ where
 
     // Wire the bulk-submit subsystem if provided.
     let state = match bulk_submit {
-        Some(b) => state.with_bulk_submit(b.jobs, b.fetcher, b.output, b.file_auth),
+        Some(BulkSubmitBundle {
+            jobs,
+            fetcher: Some(fetcher),
+            output,
+            file_auth,
+        }) => state.with_bulk_submit(jobs, fetcher, output, file_auth),
+        Some(b) => state.with_bulk_submit_purge_output(b.output),
         None => state,
     };
 
@@ -1003,6 +1021,18 @@ where
                 status_write_timeout: subscription_duration_ms_from_env(
                     "HFS_SUBSCRIPTION_STATUS_WRITE_TIMEOUT_MS",
                     default_sub_config.status_write_timeout,
+                ),
+                ws_bind_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS",
+                    default_sub_config.ws_bind_timeout,
+                ),
+                ws_send_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS",
+                    default_sub_config.ws_send_timeout,
+                ),
+                ws_delivery_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS",
+                    default_sub_config.ws_delivery_timeout,
                 ),
                 ..default_sub_config
             };
@@ -1134,9 +1164,10 @@ where
     // Tenant-scoped console metrics sit behind the same bearer-token auth as the
     // FHIR routes. The tenant is taken authoritatively from the JWT claim (see
     // TenantExtractor), so a spoofed `X-Tenant-ID` cannot widen access, and each
-    // handler only ever reads the caller's own tenant. `authz_middleware` no
-    // longer mis-classifies these `/console/*` paths as FHIR operations (see
-    // `extract_operation`), so it is a no-op here — authentication alone is the
+    // handler only ever reads the caller's own tenant. `authz_middleware` does
+    // not classify these `/console/*` routes as FHIR operations (they are not
+    // declared in `routing::requirements`; see `unrouted_operation`), so it
+    // runs no scope check here — authentication alone is the
     // control. When auth is disabled server-wide, this tier is unprotected like
     // every other route, matching existing behaviour.
     let protected_console = routing::console_metrics::protected_routes(console_protected_state);
@@ -1466,6 +1497,10 @@ fn subscription_dispatch_config(
             "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS",
             &mut config.ws_max_unbound_connections,
         ),
+        (
+            "HFS_SUBSCRIPTION_WS_CLIENT_QUEUE_CAPACITY",
+            &mut config.ws_client_queue_capacity,
+        ),
     ] {
         *field = subscription_dispatch_limit(name, lookup(name).as_deref(), *field);
     }
@@ -1478,6 +1513,43 @@ fn subscription_dispatch_config(
             Some(&raw),
             fallback.max(1),
         ));
+    }
+    // Unset keeps the engine's default, half the WebSocket byte budget.
+    const WS_TENANT_BYTES: &str = "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT";
+    if let Some(raw) = lookup(WS_TENANT_BYTES) {
+        let fallback = config.ws_max_queued_bytes / 2;
+        config.ws_max_queued_bytes_per_tenant = Some(subscription_dispatch_limit(
+            WS_TENANT_BYTES,
+            Some(&raw),
+            fallback.max(1),
+        ));
+    }
+    // Unset keeps the default, no limit; zero or garbage keeps it too.
+    for (name, field) in [
+        (
+            "HFS_SUBSCRIPTION_WS_MAX_CLIENTS",
+            &mut config.ws_max_clients,
+        ),
+        (
+            "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT",
+            &mut config.ws_max_clients_per_tenant,
+        ),
+    ] {
+        let Some(raw) = lookup(name) else {
+            continue;
+        };
+        match raw.trim().parse::<usize>() {
+            Ok(limit) if limit > 0 => *field = Some(limit),
+            _ => {
+                let effective = *field;
+                warn!(
+                    setting = name,
+                    configured = raw.as_str(),
+                    effective = ?effective,
+                    "Invalid WebSocket client limit; using default"
+                );
+            }
+        }
     }
     // Unset keeps the engine's default, half the dispatch concurrency.
     const TENANT_ATTEMPTS: &str = "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY_PER_TENANT";
@@ -1515,6 +1587,21 @@ fn subscription_dispatch_config(
         lookup(TENANT_SUBSCRIPTIONS).as_deref(),
         config.max_subscriptions_per_tenant,
     );
+    // Unset keeps the default; zero or garbage keeps it too.
+    const WS_STREAM_LIFETIME: &str = "HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS";
+    if let Some(raw) = lookup(WS_STREAM_LIFETIME) {
+        match raw.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => {
+                config.ws_max_stream_lifetime = std::time::Duration::from_secs(secs);
+            }
+            _ => warn!(
+                setting = WS_STREAM_LIFETIME,
+                configured = raw.as_str(),
+                effective_secs = config.ws_max_stream_lifetime.as_secs(),
+                "Invalid WebSocket stream lifetime; using default"
+            ),
+        }
+    }
     // Unlike the limits above, 0 is valid here: it disables the `$events` history.
     if let Some(raw) = lookup("HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE") {
         match raw.trim().parse::<usize>() {
@@ -1924,6 +2011,79 @@ mod subscription_dispatch_config_tests {
     }
 
     #[test]
+    fn websocket_tenant_share_env_is_read_and_garbage_keeps_half_the_budget() {
+        let share = |raw: Option<&str>| {
+            subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| match name {
+                    "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => Some("8192".to_string()),
+                    "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT" => raw.map(str::to_string),
+                    _ => None,
+                },
+            )
+            .ws_max_queued_bytes_per_tenant
+        };
+        assert_eq!(share(None), None, "unset is left to the engine: half");
+        assert_eq!(share(Some(" 2048 ")), Some(2048));
+        assert_eq!(
+            share(Some("8192")),
+            Some(8192),
+            "one tenant may be given it all"
+        );
+        assert_eq!(share(Some("0")), Some(4096));
+        assert_eq!(share(Some("half")), Some(4096));
+    }
+
+    #[test]
+    fn websocket_client_limit_envs_are_read_and_garbage_keeps_no_limit() {
+        let limits = |raw: Option<&str>| {
+            let config = subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    matches!(
+                        name,
+                        "HFS_SUBSCRIPTION_WS_MAX_CLIENTS"
+                            | "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT"
+                    )
+                    .then(|| raw.map(str::to_string))
+                    .flatten()
+                },
+            );
+            (config.ws_max_clients, config.ws_max_clients_per_tenant)
+        };
+        assert_eq!(limits(None), (None, None));
+        assert_eq!(limits(Some(" 300 ")), (Some(300), Some(300)));
+        assert_eq!(limits(Some("0")), (None, None));
+        assert_eq!(limits(Some("-1")), (None, None));
+        assert_eq!(limits(Some("many")), (None, None));
+    }
+
+    #[test]
+    fn websocket_stream_lifetime_env_is_read_and_garbage_keeps_the_default() {
+        let lifetime = |raw: Option<&str>| {
+            subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    (name == "HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS")
+                        .then(|| raw.map(str::to_string))
+                        .flatten()
+                },
+            )
+            .ws_max_stream_lifetime
+        };
+        let default = std::time::Duration::from_secs(86_400);
+        assert_eq!(lifetime(None), default);
+        assert_eq!(
+            lifetime(Some(" 3600 ")),
+            std::time::Duration::from_secs(3600)
+        );
+        assert_eq!(lifetime(Some("0")), default);
+        assert_eq!(lifetime(Some("-1")), default);
+        assert_eq!(lifetime(Some("1.5")), default);
+        assert_eq!(lifetime(Some("a day")), default);
+    }
+
+    #[test]
     fn event_history_size_env_accepts_zero_and_ignores_garbage() {
         let size = |raw: Option<&str>| {
             subscription_dispatch_config(
@@ -1982,9 +2142,14 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY" => "1",
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY_PER_TENANT" => "1",
                         "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS" => "4",
+                        "HFS_SUBSCRIPTION_WS_CLIENT_QUEUE_CAPACITY" => "5",
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => "4096",
+                        "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT" => "1024",
+                        "HFS_SUBSCRIPTION_WS_MAX_CLIENTS" => "500",
+                        "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT" => "50",
+                        "HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS" => "900",
                         "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT" => "5",
                         _ => panic!("unknown dispatch setting: {name}"),
                     }
@@ -1993,7 +2158,15 @@ mod subscription_dispatch_config_tests {
             },
         );
         assert_eq!(config.ws_max_queued_bytes, 4096);
+        assert_eq!(config.ws_max_queued_bytes_per_tenant, Some(1024));
+        assert_eq!(config.ws_max_clients, Some(500));
+        assert_eq!(config.ws_max_clients_per_tenant, Some(50));
+        assert_eq!(
+            config.ws_max_stream_lifetime,
+            std::time::Duration::from_secs(900)
+        );
         assert_eq!(config.ws_max_unbound_connections, 4);
+        assert_eq!(config.ws_client_queue_capacity, 5);
         let engine = helios_subscriptions::SubscriptionEngine::new(
             config,
             "https://example.org/fhir".into(),

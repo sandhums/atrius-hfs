@@ -29,6 +29,8 @@ use helios_persistence::core::bulk_submit_input::redact_urls_in;
 use reqwest::Client;
 use serde_json::{Value, json};
 
+use crate::response_body::{ReadError, read_limited, read_prefix};
+
 /// Largest 2xx response body the client reads, in bytes after decompression.
 const DEFAULT_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -42,7 +44,7 @@ const ERROR_BODY_BYTES: usize = 64 * 1024;
 ///
 /// Falls back to [`DEFAULT_MAX_RESPONSE_BYTES`] when unset or unparseable.
 /// `0` means "no limit".
-fn max_response_bytes() -> u64 {
+pub(crate) fn max_response_bytes() -> u64 {
     parse_max_response_bytes(std::env::var(MAX_RESPONSE_BYTES_ENV).ok().as_deref())
 }
 
@@ -60,41 +62,24 @@ fn parse_max_response_bytes(raw: Option<&str>) -> u64 {
 /// failing as soon as the limit is passed rather than after the whole body
 /// has been buffered. A `Content-Length` above the limit fails before any
 /// byte of the body is read.
-async fn read_json(
-    mut response: reqwest::Response,
+pub(crate) async fn read_json(
+    response: reqwest::Response,
     max_bytes: u64,
 ) -> Result<Value, TerminologyError> {
-    if response
-        .content_length()
-        .is_some_and(|declared| declared > max_bytes)
-    {
-        return Err(TerminologyError::ResponseTooLarge { limit: max_bytes });
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let body = read_limited(response, max_bytes)
         .await
-        .map_err(|e| TerminologyError::Network(redact_urls_in(&e.to_string())))?
-    {
-        if (body.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
-            return Err(TerminologyError::ResponseTooLarge { limit: max_bytes });
-        }
-        body.extend_from_slice(&chunk);
-    }
+        .map_err(|e| match e {
+            ReadError::TooLarge { limit } => TerminologyError::ResponseTooLarge { limit },
+            ReadError::Transfer(e) => TerminologyError::Network(redact_urls_in(&e.to_string())),
+        })?;
     serde_json::from_slice(&body).map_err(|e| TerminologyError::Parse(e.to_string()))
 }
 
 /// The first [`ERROR_BODY_BYTES`] decoded bytes of a non-2xx response body,
 /// as text, or fewer when the body is shorter or the transfer fails. Nothing
 /// past them is read.
-async fn read_error_body(mut response: reqwest::Response) -> String {
-    let mut body = Vec::new();
-    while body.len() < ERROR_BODY_BYTES
-        && let Ok(Some(chunk)) = response.chunk().await
-    {
-        let take = chunk.len().min(ERROR_BODY_BYTES - body.len());
-        body.extend_from_slice(&chunk[..take]);
-    }
+async fn read_error_body(response: reqwest::Response) -> String {
+    let body = read_prefix(response, ERROR_BODY_BYTES).await;
     String::from_utf8_lossy(&body).into_owned()
 }
 
@@ -224,6 +209,36 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// How many redirects one terminology request follows within its own origin.
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 10;
+
+/// Whether `target` has the scheme, host and port of `origin`.
+fn is_same_origin(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
+    origin.origin() == target.origin()
+}
+
+/// The redirect policy of the terminology clients: a redirect is followed
+/// only when it stays on the scheme, host and port the request was sent to,
+/// at most [`MAX_SAME_ORIGIN_REDIRECTS`] times.
+///
+/// Any other redirect is not followed. Its 3xx response is handed back as the
+/// answer, so the call fails like any other non-2xx status and no request,
+/// query or body reaches a host the terminology server named (#3639).
+pub(crate) fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let previous = attempt.previous();
+        let stays = previous.len() <= MAX_SAME_ORIGIN_REDIRECTS
+            && previous
+                .first()
+                .is_some_and(|first| is_same_origin(first, attempt.url()));
+        if stays {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 /// A single expanded code from a FHIR ValueSet expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedCode {
@@ -283,8 +298,13 @@ impl TerminologyServiceClient {
     /// [`TerminologyError::ResponseTooLarge`] instead of being read; the limit
     /// can be overridden with `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` (bytes; `0`
     /// disables it). At most 64 KiB of any other response body is read.
+    ///
+    /// A redirect is followed only within the origin of the request (same
+    /// scheme, host and port); any other 3xx is returned as a
+    /// [`TerminologyError::ServerError`] with that status.
     pub fn new(base_url: String) -> Self {
         let client = Client::builder()
+            .redirect(same_origin_redirects())
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(2))
             .no_proxy()
@@ -1107,5 +1127,115 @@ mod tests {
                 other => panic!("expected ServerError, got {other}"),
             }
         }
+    }
+
+    /// A server answering every request with `status` and a `Location` on
+    /// `other`, and `other` itself, which answers 200 with an expansion.
+    async fn redirect_to_another_origin(
+        status: u16,
+    ) -> (wiremock::MockServer, wiremock::MockServer) {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resourceType": "ValueSet",
+                "expansion": {"contains": [{"system": "http://s", "code": "a"}]}
+            })))
+            .mount(&other)
+            .await;
+        let location = format!("{}/elsewhere", other.uri());
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+            )
+            .mount(&server)
+            .await;
+        (server, other)
+    }
+
+    #[tokio::test]
+    async fn test_redirect_to_another_origin_is_not_followed() {
+        for status in [302u16, 307, 308] {
+            let (server, other) = redirect_to_another_origin(status).await;
+            let client = TerminologyServiceClient::new(server.uri());
+
+            let refused = |result: Option<TerminologyError>| {
+                let err = result.expect("the redirect is not followed");
+                assert!(
+                    matches!(
+                        err,
+                        TerminologyError::ServerError { status: got, detail: None, too_costly: false }
+                            if got == status
+                    ),
+                    "{err}"
+                );
+                assert!(err.to_string().contains(&format!("HTTP {status}")), "{err}");
+            };
+            refused(client.expand_value_set("http://vs").await.err());
+            refused(
+                client
+                    .expand_subsumption("http://s", "a", "is-a")
+                    .await
+                    .err(),
+            );
+            refused(client.expand_value_set_page("http://vs", 0, 10).await.err());
+            refused(client.find_concept_map("http://cm").await.err());
+
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "a {status} reached the redirect target"
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_redirect_within_the_origin_is_followed() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let location = format!("{}/new/ValueSet/$expand", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/old/ValueSet/$expand"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", location.as_str()))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/new/ValueSet/$expand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resourceType": "ValueSet",
+                "expansion": {"contains": [{"system": "http://s", "code": "a"}]}
+            })))
+            .mount(&server)
+            .await;
+
+        let client = TerminologyServiceClient::new(format!("{}/old", server.uri()));
+        let codes = client.expand_value_set("http://vs").await.unwrap();
+
+        assert_eq!(codes.len(), 1);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_same_origin_needs_the_same_scheme_host_and_port() {
+        fn same(a: &str, b: &str) -> bool {
+            is_same_origin(
+                &reqwest::Url::parse(a).unwrap(),
+                &reqwest::Url::parse(b).unwrap(),
+            )
+        }
+
+        assert!(same("http://tx.example/fhir", "http://tx.example/fhir/"));
+        assert!(same("https://tx.example/fhir", "https://tx.example:443/r4"));
+        assert!(!same("http://tx.example/fhir", "https://tx.example/fhir"));
+        assert!(!same(
+            "http://tx.example/fhir",
+            "http://tx.example:8080/fhir"
+        ));
+        assert!(!same("http://tx.example/fhir", "http://other.example/fhir"));
     }
 }

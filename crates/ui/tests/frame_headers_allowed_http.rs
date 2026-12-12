@@ -59,13 +59,24 @@ async fn listed_origins_are_named_on_pages_and_fragments() {
             policies,
             [
                 "frame-ancestors 'self' https://portal.example.org",
-                "script-src 'self'; object-src 'none'; base-uri 'none'"
+                "script-src 'self'; object-src 'none'; base-uri 'none'; \
+                 style-src 'self' 'unsafe-inline'; font-src 'self'; frame-src 'none'"
             ],
             "htmx: {htmx}"
         );
         assert!(
             response.headers().get(header::X_FRAME_OPTIONS).is_none(),
             "X-Frame-Options cannot name another origin, so it is left out"
+        );
+        assert_eq!(
+            response.headers().get(header::X_CONTENT_TYPE_OPTIONS),
+            Some(&axum::http::HeaderValue::from_static("nosniff")),
+            "htmx: {htmx}"
+        );
+        assert_eq!(
+            response.headers().get(header::REFERRER_POLICY),
+            Some(&axum::http::HeaderValue::from_static("same-origin")),
+            "htmx: {htmx}"
         );
     }
 }
