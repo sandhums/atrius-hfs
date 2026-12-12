@@ -1080,9 +1080,12 @@ impl TerminologyProvider for RemoteTerminologyProvider {
 pub fn to_outcome_issue(error: &ValidationError) -> Issue {
     let code = match error.kind {
         ErrorKind::Required => IssueType::Required,
-        ErrorKind::FixedValue | ErrorKind::PatternValue | ErrorKind::PrimitiveValue => {
-            IssueType::Value
-        }
+        ErrorKind::FixedValue
+        | ErrorKind::PatternValue
+        | ErrorKind::PrimitiveValue
+        | ErrorKind::MaxLength
+        | ErrorKind::MinValue
+        | ErrorKind::MaxValue => IssueType::Value,
         ErrorKind::FhirpathConstraint => IssueType::Invariant,
         // A known extension outside its declared context (#615): invalid
         // content by placement, not a structural malformation.

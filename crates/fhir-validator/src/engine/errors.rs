@@ -49,6 +49,12 @@ pub enum ErrorKind {
     // ------------------------------------------------------------------
     /// A primitive value failed its type-class or regex check.
     PrimitiveValue,
+    /// A string value is longer than the element's `maxLength`.
+    MaxLength,
+    /// A value is below the element's `minValue[x]`.
+    MinValue,
+    /// A value is above the element's `maxValue[x]`.
+    MaxValue,
     /// An array item matched no slice under `rules: closed`, or an unmatched
     /// item preceded matched items under `rules: openAtEnd`.
     SliceUnmatched,
@@ -274,6 +280,29 @@ pub(crate) fn msg_primitive_leap_second(type_name: &str, value: &str) -> String 
 /// [helios] a primitive string value failed the type's regex.
 pub(crate) fn msg_primitive_regex(type_name: &str, value: &str) -> String {
     format!("value '{value}' is not a valid {type_name}")
+}
+
+/// [helios] a string value longer than the element's `maxLength`.
+pub(crate) fn msg_max_length(max: u64, actual: usize) -> String {
+    format!("string length {actual} exceeds maxLength {max}")
+}
+
+/// [helios] a value below the element's `minValue[x]`.
+pub(crate) fn msg_min_value(min: &Value, actual: &Value) -> String {
+    format!(
+        "value '{}' is less than minValue '{}'",
+        render_value(actual),
+        render_value(min)
+    )
+}
+
+/// [helios] a value above the element's `maxValue[x]`.
+pub(crate) fn msg_max_value(max: &Value, actual: &Value) -> String {
+    format!(
+        "value '{}' is greater than maxValue '{}'",
+        render_value(actual),
+        render_value(max)
+    )
 }
 
 /// [reference] `FHIRPath constraint {id} error: {human}` — the wording of
