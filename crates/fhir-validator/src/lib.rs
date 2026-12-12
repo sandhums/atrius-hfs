@@ -70,8 +70,10 @@
 //!   HFS write/`$validate` passes the request
 //!   version's offline terminology. Mixed-kind discriminator sets AND as
 //!   `type: "all"`. `resolve()` is in-scope plus optional store prefetch.
-//! - `refers` (reference target types) is enforced when
-//!   `ValidationOptions::enforce_refers` is set (off by default for suite parity).
+//! - `refers` (reference target types) is enforced only where the reference
+//!   names its target type (`Type/id`, an absolute URL ending in one, or
+//!   `Reference.type`). `canonical` targets, and whether the target exists
+//!   or conforms to a target *profile*, are not checked.
 //! - `extensible`-strength bindings warn when
 //!   `EffectHandlers::check_extensible_bindings` is set (HFS:
 //!   `HFS_VALIDATION_EXTENSIBLE_BINDINGS`); only `required` is checked by

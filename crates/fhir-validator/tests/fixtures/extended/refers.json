@@ -1,5 +1,5 @@
 {
-  "desc": "refers target-type enforcement — Helios extended (requires enforce_refers)",
+  "desc": "refers target-type enforcement — Helios extended",
   "schemas": {
     "string": { "kind": "primitive-type" },
     "Reference": {
@@ -29,7 +29,7 @@
     {
       "desc": "disallowed Organization reference",
       "skip": true,
-      "comment": "refers enforcement is opt-in via ValidationOptions.enforce_refers; covered by unit test refers_enforcement.rs",
+      "comment": "these schemas do not register Patient or Group as resource types, so the target list cannot be judged; covered by refers_enforcement.rs and engine/references.rs",
       "data": {
         "resourceType": "Resource",
         "subject": { "reference": "Organization/1" }

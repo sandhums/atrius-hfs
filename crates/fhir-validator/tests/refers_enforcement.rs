@@ -1,98 +1,80 @@
-//! Opt-in `refers` target-type enforcement.
+//! `refers` target-type enforcement (#3612) through the public API.
 
 use helios_fhir_validator::{
-    FhirSchema, SchemaRegistry, UnknownProfilePolicy, ValidationOptions, Validator,
+    ErrorKind, FhirSchema, SchemaRegistry, ValidationError, ValidationOptions, Validator,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
-#[test]
-fn enforce_refers_rejects_disallowed_type() {
+fn schema(value: Value) -> FhirSchema {
+    serde_json::from_value(value).unwrap()
+}
+
+/// A `Resource` whose `subject` may point to `refers`, with `known` registered
+/// as concrete resource types.
+fn registry(refers: &[&str], known: &[&str]) -> SchemaRegistry {
     let mut registry = SchemaRegistry::new();
-    registry.insert_named(
-        "string",
-        serde_json::from_value::<FhirSchema>(json!({ "kind": "primitive-type" })).unwrap(),
-    );
+    registry.insert_named("string", schema(json!({ "kind": "primitive-type" })));
     registry.insert_named(
         "Reference",
-        serde_json::from_value::<FhirSchema>(json!({
-            "elements": { "reference": { "type": "string" } }
-        }))
-        .unwrap(),
+        schema(json!({ "elements": { "reference": { "type": "string" } } })),
     );
     registry.insert_named(
         "Resource",
-        serde_json::from_value::<FhirSchema>(json!({
+        schema(json!({
             "elements": {
                 "resourceType": { "type": "string" },
-                "subject": { "type": "Reference", "refers": ["Patient", "Group"] }
+                "subject": { "type": "Reference", "refers": refers }
             }
-        }))
-        .unwrap(),
+        })),
     );
+    for &name in known {
+        registry.insert_named(
+            name,
+            schema(json!({ "kind": "resource", "type": name, "name": name })),
+        );
+    }
+    registry
+}
 
-    let validator = Validator::new(Arc::new(registry));
-    let opts = ValidationOptions {
-        profiles: vec![],
-        use_meta_profiles: true,
-        unknown_profile: UnknownProfilePolicy::Error,
-        enforce_refers: true,
-        ..Default::default()
-    };
-    let outcome = validator.validate_sync(
-        &json!({
-            "resourceType": "Resource",
-            "subject": { "reference": "Organization/1" }
-        }),
-        &opts,
+fn target_errors(registry: SchemaRegistry, reference: &str) -> Vec<ValidationError> {
+    Validator::new(Arc::new(registry))
+        .validate_sync(
+            &json!({ "resourceType": "Resource", "subject": { "reference": reference } }),
+            &ValidationOptions::default(),
+        )
+        .errors
+        .into_iter()
+        .filter(|e| e.kind == ErrorKind::ReferenceTarget)
+        .collect()
+}
+
+#[test]
+fn a_disallowed_target_type_is_reported_once() {
+    let errors = target_errors(
+        registry(&["Patient", "Group"], &["Patient", "Group"]),
+        "Organization/1",
     );
+    assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
-        outcome.errors.iter().any(|e| {
-            e.message.contains("Organization") && e.message.contains("is not allowed here")
-        }),
-        "{:?}",
-        outcome.errors
+        errors[0].message.contains("Organization")
+            && errors[0].message.contains("is not allowed here"),
+        "{}",
+        errors[0].message
     );
 }
 
 #[test]
-fn enforce_refers_off_by_default() {
-    let mut registry = SchemaRegistry::new();
-    registry.insert_named(
-        "string",
-        serde_json::from_value::<FhirSchema>(json!({ "kind": "primitive-type" })).unwrap(),
+fn an_allowed_target_type_passes() {
+    let errors = target_errors(
+        registry(&["Patient", "Group"], &["Patient", "Group"]),
+        "Patient/1",
     );
-    registry.insert_named(
-        "Reference",
-        serde_json::from_value::<FhirSchema>(json!({
-            "elements": { "reference": { "type": "string" } }
-        }))
-        .unwrap(),
-    );
-    registry.insert_named(
-        "Resource",
-        serde_json::from_value::<FhirSchema>(json!({
-            "elements": {
-                "resourceType": { "type": "string" },
-                "subject": { "type": "Reference", "refers": ["Patient"] }
-            }
-        }))
-        .unwrap(),
-    );
-    let validator = Validator::new(Arc::new(registry));
-    let outcome = validator.validate_sync(
-        &json!({
-            "resourceType": "Resource",
-            "subject": { "reference": "Organization/1" }
-        }),
-        &ValidationOptions::default(),
-    );
-    assert!(
-        outcome
-            .errors
-            .iter()
-            .all(|e| e.kind != helios_fhir_validator::ErrorKind::ReferenceTarget),
-        "{:?}",
-        outcome.errors
-    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_target_list_the_resolver_cannot_judge_is_not_checked() {
+    let errors = target_errors(registry(&["Patient"], &[]), "Organization/1");
+    assert!(errors.is_empty(), "{errors:?}");
 }

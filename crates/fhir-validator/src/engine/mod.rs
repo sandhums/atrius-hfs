@@ -69,9 +69,6 @@ pub struct ValidationOptions {
     /// hundreds of canonical resources — useful to a profile author,
     /// noise to everyone else.
     pub check_extension_context: bool,
-    /// When true, enforce `refers` (Reference target resource-type) checks.
-    /// Off by default to preserve upstream conformance-suite parity.
-    pub enforce_refers: bool,
     /// When set, binding discriminators that name a ValueSet canonical consult
     /// this terminology at slice mark time. Package layers answer before the
     /// embedded core pack.
@@ -95,7 +92,6 @@ impl Default for ValidationOptions {
             use_meta_profiles: true,
             check_extension_context: false,
             unknown_profile: UnknownProfilePolicy::default(),
-            enforce_refers: false,
             slice_terminology: None,
             slice_binding_version: None,
             resolution_resources: Vec::new(),

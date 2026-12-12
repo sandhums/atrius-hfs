@@ -101,7 +101,6 @@ pub(super) struct WalkCtx<'a> {
     pub(super) path: PathTracker,
     /// Opt-in extension-context warnings (#615).
     check_extension_context: bool,
-    enforce_refers: bool,
     /// Package layers, then embedded core, for binding discriminators at mark time.
     pub(super) terminology: Option<Arc<crate::OfflineTerminology>>,
     /// Set by a slice matcher that could not judge an item (a binding whose
@@ -147,7 +146,6 @@ pub(super) fn validate(
         deferred: Vec::new(),
         path: PathTracker::new(resource_type),
         check_extension_context: opts.check_extension_context,
-        enforce_refers: opts.enforce_refers,
         terminology: opts.slice_terminology.clone().or_else(|| {
             opts.slice_binding_version.map(|version| {
                 Arc::new(crate::OfflineTerminology {
@@ -216,7 +214,6 @@ pub(super) fn conforms_to(
         deferred: Vec::new(),
         path: PathTracker::new(resource_type.unwrap_or_default()),
         check_extension_context: false,
-        enforce_refers: ctx.enforce_refers,
         terminology: ctx.terminology.clone(),
         slice_undecided: Cell::new(false),
         side_walk: true,
@@ -489,12 +486,6 @@ fn eval_validators(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value) {
             && compare_ordered(data, max_value) == Some(std::cmp::Ordering::Greater)
         {
             ctx.error(ErrorKind::MaxValue, errors::msg_max_value(max_value, data));
-        }
-        if ctx.enforce_refers
-            && let Some(refers) = &schema.refers
-            && !refers.is_empty()
-        {
-            check_refers(ctx, refers, data);
         }
         if let Some(constraints) = &schema.constraints {
             let path = ctx.path.render_dotted();
@@ -967,55 +958,6 @@ fn compare_ordered(actual: &Value, bound: &Value) -> Option<std::cmp::Ordering> 
         }
         (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
         _ => None,
-    }
-}
-
-/// Enforce `refers` against `Reference.reference` resource-type prefix.
-fn check_refers(ctx: &mut WalkCtx<'_>, refers: &[String], data: &Value) {
-    let Some(reference) = data
-        .as_object()
-        .and_then(|o| o.get("reference"))
-        .and_then(Value::as_str)
-    else {
-        return;
-    };
-    // Absolute URLs / fragments / urns: skip type extraction.
-    if reference.starts_with("http://")
-        || reference.starts_with("https://")
-        || reference.starts_with("urn:")
-        || reference.starts_with('#')
-    {
-        return;
-    }
-    let type_name = reference
-        .split_once('/')
-        .map(|(ty, _)| ty)
-        .unwrap_or(reference);
-    if type_name.is_empty() || type_name.contains(':') {
-        return;
-    }
-    let allowed: Vec<String> = refers
-        .iter()
-        .map(|r| {
-            // Canonical profile URLs → last path segment; bare types kept.
-            r.rsplit('/').next().unwrap_or(r).to_string()
-        })
-        .collect();
-    // Profile URLs in refers do not yield a resource type — only bare type
-    // codes (and trailing segments that look like resource types) count.
-    let type_codes: Vec<String> = allowed
-        .iter()
-        .filter(|a| a.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-        .cloned()
-        .collect();
-    if type_codes.is_empty() {
-        return;
-    }
-    if !type_codes.iter().any(|t| t == type_name) {
-        ctx.error(
-            ErrorKind::ReferenceTarget,
-            errors::msg_reference_target(type_name, &type_codes),
-        );
     }
 }
 
