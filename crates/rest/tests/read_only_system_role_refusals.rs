@@ -80,6 +80,7 @@ fn auth_state() -> Arc<AuthMiddlewareState> {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     })
 }
 
@@ -94,8 +95,10 @@ fn server() -> (TestServer, tempfile::TempDir) {
     ));
     let bulk_submit = BulkSubmitBundle {
         jobs: backend.clone() as Arc<dyn BulkSubmitJobStore>,
-        fetcher: Arc::new(HttpSubmitInputFetcher::new(None, "system/*.rs".to_string()))
-            as Arc<dyn SubmitInputFetcher>,
+        fetcher: Some(
+            Arc::new(HttpSubmitInputFetcher::new(None, "system/*.rs".to_string()))
+                as Arc<dyn SubmitInputFetcher>,
+        ),
         output: Arc::new(LocalFsOutputStore::new(
             output_dir.path(),
             "http://localhost:8080",

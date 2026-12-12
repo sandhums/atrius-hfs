@@ -1589,10 +1589,11 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 .flatten();
             let mut out: std::collections::HashMap<String, serde_json::Value> =
                 std::collections::HashMap::new();
-            if let Some(json_str) = resource_json
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str)
-            {
-                walk_concepts(&v, &codes, &mut out);
+            if let Some(json_str) = resource_json {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                    let wanted = codes.iter().map(String::as_str).collect();
+                    walk_concepts(&v, &wanted, &mut out);
+                }
             }
             Ok(out)
         })
@@ -1636,6 +1637,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
             let mut out: std::collections::HashMap<String, Vec<serde_json::Value>> =
                 std::collections::HashMap::new();
+            let wanted = codes.iter().map(String::as_str).collect();
             for r in rows {
                 let json_str_opt = r.map_err(|e| HtsError::StorageError(e.to_string()))?;
                 let Some(json_str) = json_str_opt else {
@@ -1646,7 +1648,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 };
                 let mut local: std::collections::HashMap<String, serde_json::Value> =
                     std::collections::HashMap::new();
-                walk_concepts(&v, &codes, &mut local);
+                walk_concepts(&v, &wanted, &mut local);
                 for (code, entry) in local {
                     out.entry(code).or_default().push(entry);
                 }
@@ -1664,18 +1666,17 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
 /// `resource_json` when that data isn't broken out into the SQL schema.
 fn walk_concepts(
     resource: &serde_json::Value,
-    codes: &[String],
+    codes: &std::collections::HashSet<&str>,
     out: &mut std::collections::HashMap<String, serde_json::Value>,
 ) {
     let Some(concepts) = resource.get("concept").and_then(|c| c.as_array()) else {
         return;
     };
     for c in concepts {
-        if let Some(code) = c.get("code").and_then(|v| v.as_str())
-            && codes.iter().any(|x| x == code)
-            && !out.contains_key(code)
-        {
-            out.insert(code.to_string(), c.clone());
+        if let Some(code) = c.get("code").and_then(|v| v.as_str()) {
+            if codes.contains(code) && !out.contains_key(code) {
+                out.insert(code.to_string(), c.clone());
+            }
         }
         walk_concepts(c, codes, out);
     }

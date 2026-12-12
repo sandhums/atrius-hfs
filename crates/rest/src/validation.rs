@@ -1361,12 +1361,29 @@ pub struct RemoteTerminologyProvider {
 impl RemoteTerminologyProvider {
     /// `base_url` is the terminology server root (e.g. `http://hts:9091`).
     pub fn new(base_url: String, timeout: Duration) -> Self {
+        let mut options = helios_terminology_client::ClientOptions::validation(timeout);
+        // `$validate-code` answers are a small Parameters resource. A body over
+        // 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is
+        // smaller, fails the check instead of being read (#3716).
+        let configured = helios_terminology_client::parse_max_response_bytes(
+            std::env::var("HFS_TERMINOLOGY_MAX_RESPONSE_BYTES")
+                .ok()
+                .as_deref(),
+        );
+        options.max_response_bytes = options.max_response_bytes.min(configured);
         Self {
-            client: helios_terminology_client::TerminologyClient::new(
-                base_url,
-                helios_terminology_client::ClientOptions::validation(timeout),
-            ),
+            client: helios_terminology_client::TerminologyClient::new(base_url, options),
         }
+    }
+
+    #[cfg(test)]
+    fn max_response_bytes(&self) -> u64 {
+        self.client.max_response_bytes()
+    }
+
+    #[cfg(test)]
+    fn set_max_response_bytes(&mut self, bytes: u64) {
+        self.client.set_max_response_bytes(bytes);
     }
 
     fn payload(value_set: &str, coded: &CodedValue) -> Value {
@@ -1400,7 +1417,17 @@ impl TerminologyProvider for RemoteTerminologyProvider {
         self.client
             .validate_code_bool(&key, &body)
             .await
-            .map_err(|e| TerminologyError(redact_urls_in(&e.to_string())))
+            .map_err(|e| {
+                let text = if let helios_terminology_client::TerminologyError::ResponseTooLarge {
+                    limit,
+                } = &e
+                {
+                    format!("$validate-code response is larger than the {limit}-byte limit")
+                } else {
+                    redact_urls_in(&e.to_string())
+                };
+                TerminologyError(text)
+            })
     }
 }
 
@@ -1417,12 +1444,14 @@ pub fn to_outcome_issue(error: &ValidationError) -> Issue {
         | ErrorKind::PrimitiveValue
         | ErrorKind::MaxLength
         | ErrorKind::MinValue
-        | ErrorKind::MaxValue
-        | ErrorKind::ReferenceTarget => IssueType::Value,
+        | ErrorKind::MaxValue => IssueType::Value,
         ErrorKind::FhirpathConstraint | ErrorKind::Questionnaire => IssueType::Invariant,
         // A known extension outside its declared context (#615): invalid
         // content by placement, not a structural malformation.
         ErrorKind::ExtensionContext => IssueType::Invalid,
+        // A reference to a resource type the element does not allow
+        // (#3612): well-formed content that breaks a rule of the element.
+        ErrorKind::ReferenceTarget => IssueType::Invalid,
         ErrorKind::TerminologyBinding => IssueType::CodeInvalid,
         ErrorKind::UnknownSchema | ErrorKind::UnknownProfile => IssueType::NotSupported,
         // Everything structural: unknown-element, shape, cardinality,
@@ -2062,6 +2091,169 @@ mod remote_terminology_redaction_tests {
         // out of the message (#2149).
         assert!(!err.0.contains("SECRET"), "credential leaked: {}", err.0);
         assert!(err.0.contains("503"), "{}", err.0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resourceType": "Parameters",
+                "parameter": [{"name": "result", "valueBoolean": true}]
+            })))
+            .mount(&other)
+            .await;
+        let location = format!("{}/elsewhere", other.uri());
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", location.as_str()))
+            .mount(&server)
+            .await;
+
+        let provider = RemoteTerminologyProvider::new(server.uri(), Duration::from_secs(5));
+        let coded = CodedValue::Code("male".to_string());
+        let value_set = "http://hl7.org/fhir/ValueSet/administrative-gender";
+        for _ in 0..2 {
+            let err = provider
+                .validate_code(value_set, &coded)
+                .await
+                .expect_err("the redirect is not followed");
+            assert!(err.0.contains("307"), "{}", err.0);
+        }
+
+        assert_eq!(other.received_requests().await.unwrap().len(), 0);
+        // The refusal is not cached as a verdict.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod remote_terminology_response_limit_tests {
+    use super::*;
+
+    const VALUE_SET: &str = "http://hl7.org/fhir/ValueSet/administrative-gender";
+
+    fn male() -> CodedValue {
+        CodedValue::Code("male".to_string())
+    }
+
+    fn cap(configured: u64) -> u64 {
+        helios_terminology_client::VALIDATE_CODE_MAX_RESPONSE_BYTES.min(configured)
+    }
+
+    #[test]
+    fn the_limit_never_exceeds_the_configured_terminology_limit() {
+        let one_mib = helios_terminology_client::VALIDATE_CODE_MAX_RESPONSE_BYTES;
+        assert_eq!(cap(64 * 1024 * 1024), one_mib);
+        assert_eq!(cap(u64::MAX), one_mib);
+        assert_eq!(cap(4096), 4096);
+    }
+
+    #[tokio::test]
+    async fn a_body_declared_above_the_limit_fails_the_check() {
+        helios_terminology_client::clear_caches();
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let answer = json!({
+            "resourceType": "Parameters",
+            "parameter": [{"name": "result", "valueBoolean": true}]
+        });
+        let length = serde_json::to_vec(&answer).unwrap().len() as u64;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+
+        let mut provider = RemoteTerminologyProvider::new(server.uri(), Duration::from_secs(5));
+        assert!(
+            provider.max_response_bytes()
+                <= helios_terminology_client::VALIDATE_CODE_MAX_RESPONSE_BYTES
+        );
+
+        provider.set_max_response_bytes(length - 1);
+        let err = provider
+            .validate_code(VALUE_SET, &male())
+            .await
+            .expect_err("the body is above the limit");
+        assert!(
+            err.0
+                .contains(&format!("larger than the {}-byte limit", length - 1)),
+            "{}",
+            err.0
+        );
+        assert!(err.0.contains("$validate-code"), "{}", err.0);
+
+        provider.set_max_response_bytes(length);
+        assert!(provider.validate_code(VALUE_SET, &male()).await.unwrap());
+    }
+
+    /// Serves one connection: answers `200` with a chunked body, without a
+    /// `Content-Length`, of up to `total` bytes of JSON whitespace. The handle
+    /// yields how many body bytes were written before the peer closed the
+    /// connection.
+    async fn chunked_body_server(total: usize) -> (String, tokio::task::JoinHandle<usize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/fhir+json\r\n\
+                        Transfer-Encoding: chunked\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+
+            const CHUNK: usize = 16 * 1024;
+            let mut frame = format!("{CHUNK:x}\r\n").into_bytes();
+            frame.resize(frame.len() + CHUNK, b' ');
+            frame.extend_from_slice(b"\r\n");
+            let mut sent = 0;
+            while sent < total {
+                if socket.write_all(&frame).await.is_err() {
+                    return sent;
+                }
+                sent += CHUNK;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+            sent
+        });
+        (uri, handle)
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_is_dropped_once_it_passes_the_limit() {
+        helios_terminology_client::clear_caches();
+        const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+        let (uri, served) = chunked_body_server(STREAMED_BODY_BYTES).await;
+        let provider = RemoteTerminologyProvider::new(uri, Duration::from_secs(30));
+        let limit = provider.max_response_bytes();
+        assert!(limit <= helios_terminology_client::VALIDATE_CODE_MAX_RESPONSE_BYTES);
+
+        let err = provider
+            .validate_code("http://example.org/ValueSet/streamed-over-limit", &male())
+            .await
+            .expect_err("the body is above the limit");
+
+        assert!(
+            err.0
+                .contains(&format!("larger than the {limit}-byte limit")),
+            "{}",
+            err.0
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
     }
 }
 

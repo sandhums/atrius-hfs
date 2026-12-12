@@ -185,6 +185,7 @@ async fn server_excluding(excluded: &[&str]) -> (TestServer, CollectorSink) {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let audit = Arc::new(AuditMiddlewareState {
         sink: Arc::new(sink.clone()),
@@ -204,7 +205,7 @@ async fn server_excluding(excluded: &[&str]) -> (TestServer, CollectorSink) {
         }),
         Some(BulkSubmitBundle {
             jobs: backend as Arc<dyn BulkSubmitJobStore>,
-            fetcher: Arc::new(NoFetcher) as Arc<dyn SubmitInputFetcher>,
+            fetcher: Some(Arc::new(NoFetcher) as Arc<dyn SubmitInputFetcher>),
             output: submit_output as Arc<dyn ExportOutputStore>,
             file_auth: Arc::new(BearerScopeAuth),
         }),

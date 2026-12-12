@@ -45,6 +45,9 @@ const GATEWAY_RETRY_DELAYS: [Duration; 3] = [
 /// Largest 2xx response body the client reads, in bytes after decompression.
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Largest `$validate-code` body [`ClientOptions::validation`] reads.
+pub const VALIDATE_CODE_MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+
 /// How much of a non-2xx response body is read, in bytes.
 const ERROR_BODY_BYTES: usize = 64 * 1024;
 
@@ -215,12 +218,15 @@ impl ClientOptions {
     }
 
     /// Binding `$validate-code` (write path / `$validate`).
+    ///
+    /// The body cap is 1 MiB: the answer is a small Parameters resource.
+    /// Callers may lower `max_response_bytes` further.
     pub fn validation(timeout: Duration) -> Self {
         Self {
             timeout: Some(timeout),
             connect_timeout: None,
             no_proxy: false,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_response_bytes: VALIDATE_CODE_MAX_RESPONSE_BYTES,
         }
     }
 
@@ -255,6 +261,24 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
+/// How many redirects one terminology request follows within its own origin.
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 10;
+
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let previous = attempt.previous();
+        let stays = previous.len() <= MAX_SAME_ORIGIN_REDIRECTS
+            && previous
+                .first()
+                .is_some_and(|first| first.origin() == attempt.url().origin());
+        if stays {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 impl TerminologyClient {
     /// Build a client targeting `base_url` (trailing slash is stripped).
     pub fn new(base_url: impl Into<String>, options: ClientOptions) -> Self {
@@ -268,6 +292,11 @@ impl TerminologyClient {
         if options.no_proxy {
             builder = builder.no_proxy();
         }
+        // A redirect is followed only when it stays on the scheme, host and
+        // port the request was sent to. Any other 3xx is returned as the
+        // answer, so the call fails like any other non-2xx and nothing is
+        // sent to a host the terminology server named (#3639).
+        builder = builder.redirect(same_origin_redirects());
         let http = builder.build().expect("terminology HTTP client");
         Self::with_http(http, base_url).with_max_response_bytes(options.max_response_bytes)
     }
@@ -312,12 +341,22 @@ impl TerminologyClient {
 
     /// Caps a 2xx body at `max_response_bytes` decoded bytes. `0` means no limit.
     pub fn with_max_response_bytes(mut self, max_response_bytes: u64) -> Self {
+        self.set_max_response_bytes(max_response_bytes);
+        self
+    }
+
+    /// The 2xx body cap, in decoded bytes.
+    pub fn max_response_bytes(&self) -> u64 {
+        self.max_response_bytes
+    }
+
+    /// Caps a 2xx body at `max_response_bytes` decoded bytes. `0` means no limit.
+    pub fn set_max_response_bytes(&mut self, max_response_bytes: u64) {
         self.max_response_bytes = if max_response_bytes == 0 {
             u64::MAX
         } else {
             max_response_bytes
         };
-        self
     }
 
     /// Configured terminology-server root (no trailing slash).

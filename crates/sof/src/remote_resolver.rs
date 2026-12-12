@@ -44,9 +44,9 @@ use url::Url;
 /// Applied by the fetch stage to addresses obtained from DNS resolution (to
 /// defeat DNS rebinding): an allowlisted *hostname* that resolves to a refused
 /// address is not fetched. `allow_private` is
-/// [`RemoteResolveConfig::allow_private_addresses`]: it permits RFC1918 and
-/// IPv6 ULA only, so an allowlisted hostname can point at an internal load
-/// balancer / reverse proxy.
+/// [`RemoteResolveConfig::allow_private_addresses`]: it permits RFC1918,
+/// IPv6 ULA and the deprecated IPv6 site-local `fec0::/10` only, so an
+/// allowlisted hostname can point at an internal load balancer / reverse proxy.
 pub use helios_observability::egress::is_blocked_address;
 
 /// Environment variable names (documented in `book/src/ch06-sql-on-fhir.md`).
@@ -106,7 +106,8 @@ pub struct RemoteResolveConfig {
     /// load balancer / reverse proxy (e.g. Traefik) by hostname. Even when `true`,
     /// the always-blocked ranges (loopback, link-local incl. cloud metadata,
     /// multicast, broadcast, unspecified, CGNAT, documentation, benchmarking,
-    /// reserved) remain refused — see [`is_blocked_address`].
+    /// reserved, IPv6 outside `2000::/3`) remain refused — see
+    /// [`is_blocked_address`].
     pub allow_private_addresses: bool,
     /// Maximum entries in the cross-chunk fetched-resource cache used by the
     /// streaming path (`SOF_RESOLVE_CACHE_MAX_ENTRIES`). The cache (LRU, with

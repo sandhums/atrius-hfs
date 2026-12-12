@@ -15,6 +15,7 @@ pub mod rest_hook;
 pub mod websocket;
 pub mod ws_manager;
 pub mod ws_token;
+pub mod ws_unbound;
 
 use std::collections::HashMap;
 use std::sync::Arc;

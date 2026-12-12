@@ -202,7 +202,8 @@ pub use preconditions::{
     bundle_if_none_exist_gate, bundle_if_none_match_gate, bundle_read_result,
     conditional_if_match_gate, delete_under_precondition, if_match_field_satisfied,
     if_none_match_create_lost_diagnostics, multiple_matches_entry, not_supported_entry,
-    precondition_failed_entry,
+    precondition_failed_entry, update_create_refusal, update_create_refused_diagnostics,
+    update_create_refused_entry,
 };
 pub use schema_ledger::{BASE_STEP, OUTBOX_DEAD_LETTER_STEP, OUTBOX_STEP, SCHEMA_FLAVOUR};
 pub use search::{

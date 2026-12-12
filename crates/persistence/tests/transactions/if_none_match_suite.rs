@@ -27,6 +27,7 @@ fn put_entry(id: &str, family: &str, if_none_match: Option<&str>) -> BundleEntry
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }
 }
 

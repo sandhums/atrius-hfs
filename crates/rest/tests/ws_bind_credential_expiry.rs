@@ -3,6 +3,11 @@
 //! the reason `credential-expired` when that token expires, and delivers
 //! nothing to it afterwards.
 //!
+//! It lives no longer than the longest lifetime a stream may have either
+//! (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`, #3556): whichever comes
+//! first ends it, and the longest lifetime ends it with the reason
+//! `stream-lifetime-exceeded`, also with authentication disabled.
+//!
 //! The routes are served without the authentication middleware; a layer puts
 //! the `Principal` that middleware would have produced into the request
 //! extensions.
@@ -40,6 +45,10 @@ fn credential_expired() -> Closed {
     Some((1008, "credential-expired".to_string()))
 }
 
+fn stream_lifetime_exceeded() -> Closed {
+    Some((1008, "stream-lifetime-exceeded".to_string()))
+}
+
 fn principal_at(expires_at: chrono::DateTime<Utc>) -> Principal {
     Principal {
         subject: "client-1".to_string(),
@@ -47,6 +56,10 @@ fn principal_at(expires_at: chrono::DateTime<Utc>) -> Principal {
         expires_at,
         ..Default::default()
     }
+}
+
+fn principal(expires_in: chrono::Duration) -> Principal {
+    principal_at(Utc::now() + expires_in)
 }
 
 /// The upgrade's token expiry, read when the request arrives. [`ArmedExpiry::arm`]
@@ -66,9 +79,11 @@ impl ArmedExpiry {
 /// server starts (already expired when negative), as it would behind the
 /// authentication middleware; `None` serves them with authentication disabled.
 /// The returned clock is present when a principal is, and [`ArmedExpiry::arm`]
-/// moves that expiry.
-async fn serve(
+/// moves that expiry. `max_stream_lifetime` is the longest a bound stream may
+/// live (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`).
+async fn serve_with(
     expires_in: Option<chrono::Duration>,
+    max_stream_lifetime: Duration,
 ) -> (
     std::net::SocketAddr,
     Arc<SubscriptionEngine>,
@@ -78,6 +93,7 @@ async fn serve(
     backend.init_schema().expect("init schema");
     let config = SubscriptionConfig {
         supported_channel_types: vec!["websocket".to_string()],
+        ws_max_stream_lifetime: max_stream_lifetime,
         ..Default::default()
     };
     let engine = Arc::new(SubscriptionEngine::new(
@@ -113,6 +129,29 @@ async fn serve(
         axum::serve(listener, app).await.expect("serve");
     });
     (addr, engine, expiry)
+}
+
+async fn serve(
+    expires_in: Option<chrono::Duration>,
+) -> (
+    std::net::SocketAddr,
+    Arc<SubscriptionEngine>,
+    Option<ArmedExpiry>,
+) {
+    serve_with(
+        expires_in,
+        SubscriptionConfig::default().ws_max_stream_lifetime,
+    )
+    .await
+}
+
+async fn serve_with_stream_lifetime(
+    principal: Option<Principal>,
+    max_stream_lifetime: Duration,
+) -> (std::net::SocketAddr, Arc<SubscriptionEngine>) {
+    let expires_in = principal.map(|p| p.expires_at - Utc::now());
+    let (addr, engine, _) = serve_with(expires_in, max_stream_lifetime).await;
+    (addr, engine)
 }
 
 async fn connect(addr: std::net::SocketAddr) -> Client {
@@ -322,4 +361,66 @@ async fn a_stream_stays_open_while_its_token_is_valid_or_there_is_none() {
             1
         );
     }
+}
+
+#[tokio::test]
+async fn a_stream_whose_token_outlives_the_longest_lifetime_is_closed_at_that_lifetime() {
+    let (addr, engine) = serve_with_stream_lifetime(
+        Some(principal(chrono::Duration::hours(1))),
+        Duration::from_millis(700),
+    )
+    .await;
+    let token = binding_token(&engine).await;
+    let mut socket = connect(addr).await;
+
+    bind(&mut socket, &token).await;
+    assert_eq!(
+        engine.ws_manager().client_count(TENANT_ID, SUBSCRIPTION_ID),
+        1
+    );
+
+    assert_eq!(closed(&mut socket).await, stream_lifetime_exceeded());
+    no_client_is_bound(&engine).await;
+    assert_eq!(
+        engine.ws_manager().send_to_subscription(
+            TENANT_ID,
+            SUBSCRIPTION_ID,
+            &json!({"resourceType": "Bundle"})
+        ),
+        0,
+        "nothing is delivered for the bind past its lifetime"
+    );
+}
+
+#[tokio::test]
+async fn a_token_that_expires_before_the_longest_lifetime_closes_the_stream_as_expired() {
+    let (addr, engine, expiry) =
+        serve_with(Some(chrono::Duration::seconds(2)), Duration::from_secs(30)).await;
+    let token = binding_token(&engine).await;
+    // The two seconds start at the upgrade, after topic registration.
+    expiry
+        .expect("the principal has an expiry")
+        .arm(chrono::Duration::seconds(2));
+    let mut socket = connect(addr).await;
+
+    bind(&mut socket, &token).await;
+
+    assert_eq!(closed(&mut socket).await, credential_expired());
+    no_client_is_bound(&engine).await;
+}
+
+#[tokio::test]
+async fn a_stream_bound_without_a_token_is_closed_at_the_longest_lifetime() {
+    let (addr, engine) = serve_with_stream_lifetime(None, Duration::from_millis(700)).await;
+    let token = binding_token(&engine).await;
+    let mut socket = connect(addr).await;
+
+    bind(&mut socket, &token).await;
+    assert_eq!(
+        engine.ws_manager().client_count(TENANT_ID, SUBSCRIPTION_ID),
+        1
+    );
+
+    assert_eq!(closed(&mut socket).await, stream_lifetime_exceeded());
+    no_client_is_bound(&engine).await;
 }

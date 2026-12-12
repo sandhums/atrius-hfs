@@ -47,10 +47,9 @@ fn enforce_refers_rejects_disallowed_type() {
         &opts,
     );
     assert!(
-        outcome
-            .errors
-            .iter()
-            .any(|e| e.message.contains("Organization") && e.message.contains("refers")),
+        outcome.errors.iter().any(|e| {
+            e.message.contains("Organization") && e.message.contains("is not allowed here")
+        }),
         "{:?}",
         outcome.errors
     );

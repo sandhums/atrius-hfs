@@ -99,6 +99,12 @@ Pages and htmx fragments are served with `Cache-Control: no-store` unless the
 handler sets its own policy, so the browser never redisplays one from its cache
 (for example on Back after sign-out) without asking the server.
 
+Every response of the UI router, assets included, carries
+`X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin` unless the
+handler sets its own value. The browser sends the full `Referer` to `/ui`
+itself, which the version and tenant switchers read to return to the submitting
+page, and none to another origin.
+
 To update htmx, replace `assets/htmx.min.js` with the new pinned release and
 note the version bump in the commit.
 
@@ -561,7 +567,10 @@ scopes decide what is asked (`terminology_access::TerminologyAccess`, the
 rule `$sql-run` applies): a kind — `ValueSet`, `ConceptMap` — is requested
 and shown only with an unrestricted Search grant on it, no request is made
 for a caller with neither, and a dependency left unanswered for that reason
-is `Withheld` ("Not looked up"), never "Not found". With authentication on
+is `Withheld` ("Not looked up"), never "Not found". A session the gate
+marked `login::Unverified` — its token was not accepted, or its tenant claim
+is one the FHIR API refuses — is treated as holding neither grant, whatever
+its scopes (#3677). With authentication on
 and no interactive login, no caller can be identified and nothing is looked
 up. Resolution runs once
 per render, is memoized per request by `dep.resource` (a repeated dependency
@@ -1035,7 +1044,7 @@ cargo run -p helios-hfs   # then open http://127.0.0.1:8080/ui
 | `/ui/editor` | GET | Standalone schema-driven resource editor |
 | `/ui/editor/render` | POST | Applies every structural mutation and re-renders; the document rides with the request. `pane=form` (#843) renders only the guided-form panel — hidden state plus the card, no JSON view — for a host that keeps its own JSON editor (the View Definitions and SQL Query/SQL View Details pages' CodeMirror panes). `hidden` (#840) is a comma-separated list of first-level element names the host neither shows nor lets this endpoint mutate (`content`, for a Library edited as SQL Query/SQL View Details, whose SQL attachment lives in its own card); `legend` (#840) overrides which of the guided-form card's explanatory legends renders (`resource`/`view-definition`/`sql-library`) independently of the document's own `resourceType` — see `editor::Legend` |
 | `/ui/json-view/render` | POST | Renders raw `application/json` as a highlighted, foldable HTML fragment; applies no FHIR semantics and retains no payload |
-| `/ui/editor/expand` | GET | ValueSet expansion, proxied to `HFS_TERMINOLOGY_SERVER` |
+| `/ui/editor/expand` | GET | ValueSet expansion, proxied to `HFS_TERMINOLOGY_SERVER` with the server's own credentials. Made only for a caller who may search `ValueSet` (`terminology_access::TerminologyAccess`, the rule the SQL Library lookup applies): every caller with authentication off, no caller with authentication on and no interactive login, and a signed-in session whose token carries an unrestricted Search grant on `ValueSet`. Any other caller gets `204`, the answer given when no terminology server is configured, and no request is sent (#3773) |
 | `/ui/resources/params` | GET | Per-type search-parameter catalog backing the builder's parameter typeahead (and datalists) |
 | `/ui/search` | GET | Natural-language search — **registered only when NL search is enabled** |
 | `/ui/search-parameters` | GET | SearchParameter viewer (#238): rail, facets, paginated table, detail panel, plus the write half |
@@ -1125,7 +1134,10 @@ falls through to the normal REST surface.
   still applies it
   without JavaScript. With no settings
   store configured, there
-  is nothing to render and every rail opens on its page default instead. The
+  is nothing to render and every rail opens on its page default instead. A
+  page opened by a request from another site shows the selection its URL names
+  and records nothing, neither the rail's `last`/`recent` nor the Home chart
+  selection (#3663). The
   async export workspaces' job lists live there too —
   `byTenant.<tenant>.bulkExport.jobs` and `byTenant.<tenant>.sqlExport.jobs` —
   one member per job, keyed by a locally-generated id, written with the same

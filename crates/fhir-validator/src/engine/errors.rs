@@ -306,14 +306,6 @@ pub(crate) fn msg_max_value(max: &Value, actual: &Value) -> String {
     )
 }
 
-/// [helios] Reference target type not allowed by `refers`.
-pub(crate) fn msg_reference_target(actual: &str, allowed: &[String]) -> String {
-    format!(
-        "reference target type '{actual}' is not in refers [{}]",
-        allowed.join(", ")
-    )
-}
-
 /// [reference] `FHIRPath constraint {id} error: {human}` — the wording of
 /// the reference validator, including its fallback when `human` is absent.
 pub(crate) fn msg_fhirpath_constraint(id: &str, human: Option<&str>) -> String {
@@ -349,7 +341,8 @@ pub(crate) fn msg_constraints_not_run(detail: &str) -> String {
 }
 
 /// [helios] the evaluator ran out of its time budget for the resource
-/// before reaching `count` of its `total` FHIRPath constraints.
+/// before reaching, or while evaluating, `count` of its `total` FHIRPath
+/// constraints.
 pub(crate) fn msg_constraints_not_reached(count: usize, total: usize, detail: &str) -> String {
     format!("{count} of {total} FHIRPath constraints were not evaluated: {detail}")
 }
@@ -365,6 +358,14 @@ pub(crate) fn msg_schema_chain_too_deep(reference: &str, limit: usize) -> String
     format!(
         "schema '{reference}' is reached through more than {limit} chained base, type or \
          contentReference links and was not applied"
+    )
+}
+
+/// [helios] a reference names a resource type the element does not allow.
+pub(crate) fn msg_reference_target(target: &str, allowed: &[String]) -> String {
+    format!(
+        "a reference to {target} is not allowed here; allowed target types are: {}",
+        allowed.join(", ")
     )
 }
 
@@ -501,6 +502,7 @@ mod tests {
             (ErrorKind::PatternValue, "pattern-value"),
             (ErrorKind::FhirpathConstraint, "fhirpath-constraint"),
             (ErrorKind::TerminologyBinding, "terminology-binding"),
+            (ErrorKind::ReferenceTarget, "reference-target"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(s));
         }
