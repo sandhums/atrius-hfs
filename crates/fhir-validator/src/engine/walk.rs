@@ -468,25 +468,7 @@ fn eval_validators(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value) {
                 errors::msg_pattern_value(pattern, data),
             );
         }
-        if let Some(max_length) = schema.max_length
-            && let Some(s) = data.as_str()
-            && (s.chars().count() as u64) > max_length
-        {
-            ctx.error(
-                ErrorKind::MaxLength,
-                errors::msg_max_length(max_length, s.chars().count()),
-            );
-        }
-        if let Some(min_value) = &schema.min_value
-            && compare_ordered(data, min_value) == Some(std::cmp::Ordering::Less)
-        {
-            ctx.error(ErrorKind::MinValue, errors::msg_min_value(min_value, data));
-        }
-        if let Some(max_value) = &schema.max_value
-            && compare_ordered(data, max_value) == Some(std::cmp::Ordering::Greater)
-        {
-            ctx.error(ErrorKind::MaxValue, errors::msg_max_value(max_value, data));
-        }
+        super::bounds::validate_bounds(ctx, schema, data);
         if let Some(constraints) = &schema.constraints {
             let path = ctx.path.render_dotted();
             for (id, c) in constraints {
@@ -946,19 +928,6 @@ fn merge_extension_schema(entry: &FhirSchema, resolved: Option<&FhirSchema>) -> 
         regex,
     );
     out
-}
-
-/// Compare ordered scalar values (numbers / ISO-ish date strings).
-fn compare_ordered(actual: &Value, bound: &Value) -> Option<std::cmp::Ordering> {
-    match (actual, bound) {
-        (Value::Number(a), Value::Number(b)) => {
-            let af = a.as_f64()?;
-            let bf = b.as_f64()?;
-            af.partial_cmp(&bf)
-        }
-        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
-        _ => None,
-    }
 }
 
 /// Lodash-style `_.isMatch`: partial deep match. Every key present in

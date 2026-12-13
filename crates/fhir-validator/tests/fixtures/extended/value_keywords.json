@@ -65,6 +65,21 @@
           "message": "value '2019-12-31' is less than minValue '2020-01-01'"
         }
       ]
+    },
+    {
+      "desc": "a coarser date that is certainly below minValue",
+      "data": { "resourceType": "Resource", "start": "2019" },
+      "errors": [
+        {
+          "type": "min-value",
+          "path": "Resource.start",
+          "message": "value '2019' is less than minValue '2020-01-01'"
+        }
+      ]
+    },
+    {
+      "desc": "a coarser date whose order against the bound is undefined",
+      "data": { "resourceType": "Resource", "start": "2020" }
     }
   ]
 }
