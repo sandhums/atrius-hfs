@@ -652,6 +652,9 @@ mod tenant_existence_suite;
 #[path = "common/sof_terminology_suite.rs"]
 mod sof_terminology_suite;
 
+#[path = "common/subscription_authority_suite.rs"]
+mod subscription_authority_suite;
+
 /// Backend-agnostic `PUT/DELETE [type]?[criteria]` transaction scenarios
 /// (#859), shared with the SQLite and PostgreSQL suites.
 #[path = "transactions/conditional_url_suite.rs"]
@@ -4308,6 +4311,7 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
         "bulk_provider_submissions",
         "sof_terminology_registry",
         "sof_terminology_rows",
+        "subscription_authority",
     ];
 
     let tenant_a = create_tenant("tenant-purgec-a");
@@ -14511,6 +14515,18 @@ async fn mongodb_integration_sof_terminology_store_suite() {
     sof_terminology_suite::run_all(&backend, "sof-term", Some(&residue)).await;
 }
 
+/// #3021: the Subscription writer-authority store contract.
+#[tokio::test]
+async fn mongodb_integration_subscription_authority_store_suite() {
+    let Some(backend) = create_backend("subscription_authority").await else {
+        eprintln!(
+            "Skipping mongodb_integration_subscription_authority_store_suite (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    subscription_authority_suite::run_all(&backend, "sub-auth").await;
+}
+
 /// #1912: the tenant-scoped existence probe answers as `count_by_tenant` did.
 #[tokio::test]
 async fn mongodb_integration_tenant_has_resources_matches_discovery() {
@@ -14599,6 +14615,7 @@ mod bulk_submit {
         async fn fetch_manifest(
             &self,
             _tenant: &helios_persistence::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _headers: &[(String, String)],
             _oauth: &[String],
@@ -14610,6 +14627,7 @@ mod bulk_submit {
         async fn open_file_stream(
             &self,
             _tenant: &helios_persistence::TenantId,
+            _owner: Option<&str>,
             url: &str,
             _headers: &[(String, String)],
             _requires_access_token: bool,

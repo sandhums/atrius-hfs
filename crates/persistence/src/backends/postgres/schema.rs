@@ -17,8 +17,7 @@ use crate::core::schema_ledger::{
 use crate::error::{BackendError, StorageResult};
 
 /// Current schema version. Derived stamp: `PG_STEPS.len() + 1`.
-pub const SCHEMA_VERSION: i32 = 62;
-
+pub const SCHEMA_VERSION: i32 = 63;
 pub use crate::core::schema_ledger::SCHEMA_FLAVOUR;
 
 /// Ordered named steps. Index [`OUTBOX_STEP_INDEX`] must stay `subscription_outbox`.
@@ -60,9 +59,10 @@ pub use crate::core::schema_ledger::SCHEMA_FLAVOUR;
 /// `bulk_manifests_added_at_index_pending` and
 /// `search_index_composite_partial_fast_path`, then slot-2, phase, and `dead_at`.
 /// Helios v57 is `bulk_manifests_attempts` (`#2664`). Helios v58 is
-/// `search_parameter_epoch` (`#3562`), placed right after it and before the
-/// fork-only tail. A Helios-numbered database at v57 still runs the epoch
-/// step; v58 maps through it.
+/// `search_parameter_epoch` (`#3562`). Helios v59 is `subscription_authority`
+/// (`#3021`), placed right after the epoch step and before the fork-only tail.
+/// A Helios-numbered database at v58 still runs the authority step; v59 maps
+/// through it.
 const PG_STEPS: &[&str] = &[
     "search_index_enhanced_columns",
     "resource_fts",
@@ -122,6 +122,7 @@ const PG_STEPS: &[&str] = &[
     "search_index_quantity_high",
     "bulk_manifests_attempts",
     "search_parameter_epoch",
+    "subscription_authority",
     "search_index_slot2_columns",
     "bulk_manifests_phase_progress",
     OUTBOX_DEAD_LETTER_STEP,
@@ -616,6 +617,7 @@ async fn run_pg_step(
         "search_index_quantity_high" => migrate_search_index_quantity_high(client, fresh).await,
         "bulk_manifests_attempts" => migrate_v56_to_v57(client).await,
         "search_parameter_epoch" => migrate_v57_to_v58(client).await,
+        "subscription_authority" => migrate_v58_to_v59(client).await,
         "search_index_slot2_columns" => migrate_v37_to_v38(client).await,
         "bulk_manifests_phase_progress" => migrate_v39_to_v40(client).await,
         OUTBOX_DEAD_LETTER_STEP => migrate_v38_to_v39(client).await,
@@ -1035,6 +1037,17 @@ fn search_parameter_epoch_ddl() -> Vec<String> {
          ON CONFLICT (tenant_id) DO NOTHING"
     ));
     statements
+}
+
+/// v58 -> v59 (#3021): `subscription_authority`, the authority of each
+/// Subscription's last writer, kept outside the resource so no client write
+/// can change it.
+async fn migrate_v58_to_v59(client: &deadpool_postgres::Client) -> StorageResult<()> {
+    client
+        .batch_execute(super::subscription_authority::CREATE_TABLE_SQL)
+        .await
+        .map_err(|e| pg_error(format!("Migration v58->v59 failed: {e}")))?;
+    Ok(())
 }
 
 /// v53 -> v54: index `bulk_submissions(updated_at)` for the expired-submission
@@ -8505,6 +8518,55 @@ mod postgres_integration_migrations {
 
         client.batch_execute("TRUNCATE resources").await.unwrap();
         assert_eq!(epochs(&client).await, vec![("with-sp".to_string(), 2)]);
+    }
+
+    /// #3021: the subscription-authority table exists on a fresh database and
+    /// on one that replays the named step.
+    #[tokio::test]
+    async fn postgres_integration_v58_to_v59_adds_subscription_authority() {
+        let _guard = POSTGRES_TEST_LOCK.lock().await;
+        let pg = shared_pg().await;
+        let backend = create_database(
+            pg,
+            &format!("hfs_v59_test_{}", uuid::Uuid::new_v4().simple()),
+        )
+        .await;
+        let mut client = backend.get_client().await.unwrap();
+        initialize_schema(&mut client)
+            .await
+            .expect("initialize current schema fixture");
+        client
+            .batch_execute("DROP TABLE subscription_authority;")
+            .await
+            .expect("take v59 back out of the fixture");
+        client
+            .execute(
+                "DELETE FROM schema_migrations WHERE name = 'subscription_authority'",
+                &[],
+            )
+            .await
+            .expect("unrecord the authority step for replay");
+        initialize_schema(&mut client)
+            .await
+            .expect("migrate v58 to v59");
+        assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
+        let columns: Vec<String> = client
+            .query(
+                "SELECT column_name FROM information_schema.columns
+                  WHERE table_name = 'subscription_authority'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        for expected in ["tenant_id", "subscription_id", "data", "recorded_at"] {
+            assert!(
+                columns.iter().any(|column| column == expected),
+                "missing {expected}"
+            );
+        }
     }
 
     #[tokio::test]

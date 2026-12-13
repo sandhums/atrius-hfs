@@ -234,6 +234,7 @@ AWS_REGION=us-east-1 \
 | `HFS_SERVER_PORT` | `8080` | Server port |
 | `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind. With authentication off (`HFS_AUTH_ENABLED`), any other address than loopback is logged as a warning at startup: any peer that can reach the listener can read and write every tenant's resources |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public HTTP(S) base used in `Location` headers and Bundle links |
+| `HFS_PUBLIC_URL_FROM_REQUEST` | `false` | Build response links and `Location` from the request's address, keeping the `HFS_BASE_URL` path: the `Host` header, or `X-Forwarded-Proto`/`-Host`/`-Port` when the connection comes from a proxy in `HFS_TRUSTED_PROXIES`. The host must be a loopback name, the `HFS_BASE_URL` host or a name in `HFS_ALLOWED_HOSTS`; any other request gets `HFS_BASE_URL` links |
 | `HFS_DATABASE_URL` | `fhir.db` | Database URL (SQLite path or PostgreSQL connection string) |
 | `HFS_DATA_DIR` | `./data` | Directory containing FHIR data files (search parameters) |
 | `HFS_SEARCH_PARAM_CACHE_TTL` | `3600` | Seconds between refreshes of the in-memory SearchParameter registry from storage; a param POSTed to one cluster node becomes visible to others within this interval. `0` disables the refresh. |
@@ -249,7 +250,8 @@ Set `HFS_BASE_URL` to the URL clients use, including any reverse-proxy path
 prefix, for example `https://fhir.example.com/fhir`. HFS accepts only absolute
 `http` or `https` URLs without credentials, query strings, or fragments. It
 removes trailing slashes at startup. HFS does not derive this value from
-`Host`, `Forwarded`, or `X-Forwarded-*` request headers.
+`Host`, `Forwarded`, or `X-Forwarded-*` request headers, unless
+`HFS_PUBLIC_URL_FROM_REQUEST` is on.
 
 **Limits & behavior**
 
@@ -470,6 +472,8 @@ JWT/bearer auth (`HFS_AUTH_*`, e.g. `HFS_AUTH_ENABLED`, `HFS_AUTH_JWKS_URL`, `HF
 | `HFS_SUBSCRIPTION_REHYDRATE` | `true` | Reload stored `Subscription`/`SubscriptionTopic` resources into the engine at startup, so subscriptions keep delivering across a restart |
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE` | `true` | Re-run the activation handshake for stored `requested` subscriptions during rehydration |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | `100` | Events remembered per subscription for `GET Subscription/{id}/$events` (in memory, lost on restart); `0` disables the history |
+| `HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS` | *(unset: off)* | Turn a Subscription `off` once its writer's authority, recorded on each authenticated write, is older than this many seconds; unset or `0` never does |
+| `HFS_SUBSCRIPTION_UNRECORDED_AUTHORITY` | `keep` | With a maximum age set, what happens to a Subscription with no recorded authority: `keep` delivering or `stop` it |
 | `HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS` | `256` | WebSocket connections that may be waiting to send their bind message at once; an upgrade past the limit is refused with `503` and `Retry-After`. One peer address holds at most half of them (at least one), and so does one tenant when authentication is enabled; an upgrade past a share is refused the same way. The peer address follows `HFS_TRUSTED_PROXIES` and `HFS_RATE_LIMIT_IPV6_PREFIX` |
 | `HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS` | `10000` | How long a WebSocket connection may take to send its bind message (`1008 bind-timeout` past it) |
 | `HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS` | `30000` | How long a bound WebSocket client may take to accept one frame, whatever its size (`1008 client-too-slow` past it); raise it for large `full-resource` notifications over slow links |

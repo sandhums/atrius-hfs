@@ -124,6 +124,7 @@ pub mod search;
 pub mod sof_runner;
 pub mod sof_terminology;
 pub mod storage;
+pub mod subscription_authority;
 pub mod subscription_outbox;
 pub mod tenant_discovery;
 pub mod transaction;
@@ -223,6 +224,7 @@ pub use storage::{
     ConditionalUpdateResult, DailyResourceCount, PatchFormat, PurgableStorage, ResourceCountDelta,
     ResourceStorage, TenantRecord, WriteMarker, bucket_floor, restore_cas_miss,
 };
+pub use subscription_authority::{SubscriptionAuthority, SubscriptionAuthorityStore};
 pub use subscription_outbox::{
     CLOUDEVENTS_SPEC_VERSION, DynSubscriptionOutboxStore, InMemorySubscriptionOutbox,
     OUTBOX_EVENT_TYPE, OutboxEventType, SubscriptionOutboxEntry, SubscriptionOutboxStore,

@@ -16,8 +16,7 @@ use crate::core::schema_ledger::{
 use crate::error::StorageResult;
 
 /// Current schema version. Derived stamp: `SQLITE_STEPS.len() + 1`.
-pub const SCHEMA_VERSION: i32 = 52;
-
+pub const SCHEMA_VERSION: i32 = 53;
 pub use crate::core::schema_ledger::SCHEMA_FLAVOUR;
 
 /// Ordered named steps. Index [`OUTBOX_STEP_INDEX`] must stay `subscription_outbox`.
@@ -56,6 +55,10 @@ pub use crate::core::schema_ledger::SCHEMA_FLAVOUR;
 /// maps through `history_updated_index` (index 39, `#2107`) and still runs
 /// terminology and `dead_at`. Helios v41 maps through `sof_terminology_tables`
 /// (index 40, `#1824`) and still runs Helios v42–v46 search-index steps and `dead_at`.
+/// Helios v50 is `bulk_manifests_attempts` (`#2664`). Helios v51 is
+/// `subscription_authority` (`#3021`), placed right after it and before the
+/// fork dead-letter step. A Helios-numbered database at v50 still runs the
+/// authority step; v51 maps through it.
 type SqliteStep = fn(&Connection) -> StorageResult<()>;
 
 const SQLITE_STEPS: &[(&str, SqliteStep)] = &[
@@ -109,6 +112,7 @@ const SQLITE_STEPS: &[(&str, SqliteStep)] = &[
     ("search_index_value_reference_target", migrate_v47_to_v48),
     ("search_index_quantity_high", migrate_v48_to_v49),
     ("bulk_manifests_attempts", migrate_v49_to_v50),
+    ("subscription_authority", migrate_v50_to_v51),
     (OUTBOX_DEAD_LETTER_STEP, migrate_v26_to_v27),
 ];
 
@@ -2934,6 +2938,14 @@ fn migrate_v49_to_v50(conn: &Connection) -> StorageResult<()> {
         .map_err(|e| migration_err(format!("v50 add attempts: {e}")))?;
     }
     Ok(())
+}
+
+/// Migrate from schema version 50 to version 51 (#3021): `subscription_authority`,
+/// the authority of each Subscription's last writer, kept outside the resource
+/// so no client write can change it.
+fn migrate_v50_to_v51(conn: &Connection) -> StorageResult<()> {
+    super::subscription_authority::create_table(conn)
+        .map_err(|e| migration_err(format!("v51 subscription authority: {e}")))
 }
 
 /// Migrate from schema version 48 to version 49 (#2602): the upper bound of
@@ -6272,6 +6284,38 @@ mod tests {
         assert_eq!(get_schema_version(&conn).unwrap(), SCHEMA_VERSION);
         assert!(applied_steps(&conn).contains(OUTBOX_DEAD_LETTER_STEP));
     }
+
+    /// #3021: the subscription-authority table exists on a fresh database and
+    /// on one that replays the named step.
+    #[test]
+    fn test_v51_adds_subscription_authority() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_schema(&conn).unwrap();
+        let columns = table_columns(&conn, "subscription_authority").unwrap();
+        for expected in ["tenant_id", "subscription_id", "data", "recorded_at"] {
+            assert!(columns.iter().any(|c| c == expected), "missing {expected}");
+        }
+
+        let migrated = Connection::open_in_memory().unwrap();
+        initialize_schema(&migrated).unwrap();
+        migrated
+            .execute_batch("DROP TABLE subscription_authority;")
+            .unwrap();
+        migrated
+            .execute(
+                "DELETE FROM schema_migrations WHERE name = 'subscription_authority'",
+                [],
+            )
+            .unwrap();
+        initialize_schema(&migrated).unwrap();
+        assert_eq!(get_schema_version(&migrated).unwrap(), SCHEMA_VERSION);
+        assert!(
+            !table_columns(&migrated, "subscription_authority")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// #1127: the v32 file-progress table and skipped counter exist on a fresh
     /// database, and replaying the migration on one that has them is a no-op.
     #[test]

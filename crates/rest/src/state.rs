@@ -21,6 +21,7 @@ use crate::bulk_export_auth::ExportFileAuth;
 use crate::config::{BulkExportConfig, BulkSubmitConfig, ServerConfig};
 use crate::export::ExportJobController;
 use crate::handlers::dashboard_counts::DashboardCountsObserver;
+use crate::middleware::allowed_hosts::AllowedHosts;
 use crate::middleware::auth::AuthMiddlewareState;
 use crate::public_url::PublicUrl;
 
@@ -95,6 +96,10 @@ pub struct AppState<S> {
 
     /// Validated public URL used by response builders.
     public_url: PublicUrl,
+
+    /// The hosts a response link may name when `HFS_PUBLIC_URL_FROM_REQUEST`
+    /// is on.
+    link_hosts: AllowedHosts,
 
     /// Authentication configuration (always present, may be disabled).
     auth_config: Arc<AuthConfig>,
@@ -183,6 +188,7 @@ impl<S> Clone for AppState<S> {
             config: Arc::clone(&self.config),
             large_bundle_gate: self.large_bundle_gate.clone(),
             public_url: self.public_url.clone(),
+            link_hosts: self.link_hosts.clone(),
             auth_config: Arc::clone(&self.auth_config),
             auth: self.auth.clone(),
             sof_runner: self.sof_runner.clone(),
@@ -207,6 +213,14 @@ impl<S> Clone for AppState<S> {
             write_observability: self.write_observability.clone(),
         }
     }
+}
+
+/// The hosts a link built from a request's address may name: the loopback
+/// names, the host of `HFS_BASE_URL` and the names in `HFS_ALLOWED_HOSTS`
+/// (`*` for any). Unlike the check on incoming requests, this one is in force
+/// on every bind address, an empty list included.
+fn link_hosts_for(config: &ServerConfig) -> AllowedHosts {
+    AllowedHosts::new("127.0.0.1", &config.allowed_hosts, Some(&config.base_url))
 }
 
 fn large_bundle_gate(config: &ServerConfig) -> Option<Arc<tokio::sync::Semaphore>> {
@@ -240,10 +254,12 @@ impl<S: ResourceStorage> AppState<S> {
             .with_storage_resolve(storage.clone()),
         );
         let gate = large_bundle_gate(&config);
+        let link_hosts = link_hosts_for(&config);
         Self {
             storage,
             config: Arc::new(config),
             public_url,
+            link_hosts,
             auth_config: Arc::new(AuthConfig::default()),
             auth: None,
             sof_runner: None,
@@ -310,10 +326,12 @@ impl<S: ResourceStorage> AppState<S> {
             .with_storage_resolve(storage.clone()),
         );
         let gate = large_bundle_gate(&config);
+        let link_hosts = link_hosts_for(&config);
         Self {
             storage,
             config: Arc::new(config),
             public_url,
+            link_hosts,
             auth_config: Arc::new(auth_config),
             auth: auth_state,
             sof_runner: None,
@@ -559,15 +577,32 @@ impl<S: ResourceStorage> AppState<S> {
         &self.config.base_url
     }
 
+    /// The configured `HFS_BASE_URL`.
+    pub(crate) fn public_url(&self) -> &PublicUrl {
+        &self.public_url
+    }
+
+    /// The hosts a link built from a request's address may name.
+    pub(crate) fn link_hosts(&self) -> &AllowedHosts {
+        &self.link_hosts
+    }
+
+    /// The base for links in this request's response: the request's own
+    /// address when `HFS_PUBLIC_URL_FROM_REQUEST` is on, else `HFS_BASE_URL`.
+    fn base_for<'a>(&'a self, tenant: &'a crate::extractors::TenantExtractor) -> &'a PublicUrl {
+        tenant.request_base().unwrap_or(&self.public_url)
+    }
+
     /// Returns the public base for the way this request selected its tenant.
     pub(crate) fn public_base_url_for_request(
         &self,
         tenant: &crate::extractors::TenantExtractor,
     ) -> String {
+        let base = self.base_for(tenant);
         if tenant.is_url_based() {
-            self.public_url.with_segments([tenant.tenant_id()])
+            base.with_segments([tenant.tenant_id()])
         } else {
-            self.public_url.as_str().to_string()
+            base.as_str().to_string()
         }
     }
 
@@ -582,7 +617,7 @@ impl<S: ResourceStorage> AppState<S> {
             all_segments.push(tenant.tenant_id().to_string());
         }
         all_segments.extend(segments.into_iter().map(str::to_string));
-        self.public_url.with_segments(all_segments)
+        self.base_for(tenant).with_segments(all_segments)
     }
 
     /// The `Location` of a stored resource version, as a create (or an update
@@ -624,7 +659,7 @@ impl<S: ResourceStorage> AppState<S> {
             all_segments.push(tenant.tenant_id().to_string());
         }
         all_segments.extend(segments.into_iter().map(str::to_string));
-        self.public_url
+        self.base_for(tenant)
             .with_segments_and_query(all_segments, query.unwrap_or_default())
     }
 

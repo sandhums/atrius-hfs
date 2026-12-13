@@ -217,11 +217,18 @@ pub(crate) const WITHHELD_ISSUE_TEXT: &str = "The patched resource is not valid.
 /// `expression` and `location`, loses `diagnostics`, and has
 /// [`WITHHELD_ISSUE_TEXT`] as its `details`. Any other error is returned as
 /// it is.
+///
+/// The outcome as the validator wrote it is logged at `debug`, so an operator
+/// can still see why the write was refused; it stays on the server.
 fn without_issue_text(error: RestError) -> RestError {
     let mut outcome = match error {
         RestError::ValidationFailed { outcome } => outcome,
         other => return other,
     };
+    debug!(
+        %outcome,
+        "validation issue text withheld from a caller without read on the resource"
+    );
     if let Some(outcome) = outcome.as_object_mut() {
         outcome.remove("text");
     }
@@ -465,6 +472,14 @@ where
         "Resource patched"
     );
 
+    super::subscription_authority::record_writer(
+        &state,
+        tenant.context(),
+        &resource_type,
+        stored.id(),
+        principal.as_ref().map(|p| &p.0),
+    )
+    .await;
     super::write_event::report(
         &state,
         tenant.context(),
@@ -678,6 +693,14 @@ where
                     stored.content(),
                 );
             }
+            super::subscription_authority::record_writer(
+                &state,
+                tenant.context(),
+                &resource_type,
+                stored.id(),
+                principal.as_ref().map(|p| &p.0),
+            )
+            .await;
             // Announced like the instance patch above (#862).
             super::write_event::report(
                 &state,

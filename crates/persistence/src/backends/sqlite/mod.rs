@@ -78,6 +78,7 @@ pub mod search;
 mod search_impl;
 mod sof_terminology;
 mod storage;
+mod subscription_authority;
 mod subscription_outbox;
 mod sync_failures;
 mod transaction;
