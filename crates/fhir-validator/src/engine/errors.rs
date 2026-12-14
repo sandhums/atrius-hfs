@@ -49,14 +49,12 @@ pub enum ErrorKind {
     // ------------------------------------------------------------------
     /// A primitive value failed its type-class or regex check.
     PrimitiveValue,
-    /// String longer than `maxLength`.
+    /// A string value is longer than the element's `maxLength`.
     MaxLength,
-    /// Value below `minValue`.
+    /// A value is below the element's `minValue[x]`.
     MinValue,
-    /// Value above `maxValue`.
+    /// A value is above the element's `maxValue[x]`.
     MaxValue,
-    /// `Reference.reference` target type not in `refers`.
-    ReferenceTarget,
     /// An array item matched no slice under `rules: closed`, or an unmatched
     /// item preceded matched items under `rules: openAtEnd`.
     SliceUnmatched,
@@ -72,6 +70,9 @@ pub enum ErrorKind {
     /// warning severity: context matching is conservative and ad-hoc
     /// extensions must stay permissive.
     ExtensionContext,
+    /// A reference names a resource type its element does not allow
+    /// (`refers`, #3612).
+    ReferenceTarget,
     /// QuestionnaireResponse failed Questionnaire-driven checks.
     Questionnaire,
 }
@@ -283,27 +284,44 @@ pub(crate) fn msg_primitive_regex(type_name: &str, value: &str) -> String {
     format!("value '{value}' is not a valid {type_name}")
 }
 
-/// [helios] `maxLength` exceeded.
+/// [helios] a string value longer than the element's `maxLength`.
 pub(crate) fn msg_max_length(max: u64, actual: usize) -> String {
     format!("string length {actual} exceeds maxLength {max}")
 }
 
-/// [helios] value below `minValue`.
+/// [helios] a value below the element's `minValue[x]`.
 pub(crate) fn msg_min_value(min: &Value, actual: &Value) -> String {
     format!(
         "value '{}' is less than minValue '{}'",
-        render_value(actual),
-        render_value(min)
+        render_bounded(actual),
+        render_bounded(min)
     )
 }
 
-/// [helios] value above `maxValue`.
+/// [helios] a value above the element's `maxValue[x]`.
 pub(crate) fn msg_max_value(max: &Value, actual: &Value) -> String {
     format!(
         "value '{}' is greater than maxValue '{}'",
-        render_value(actual),
-        render_value(max)
+        render_bounded(actual),
+        render_bounded(max)
     )
+}
+
+/// A compared value for a bound message: a Quantity as its value and unit
+/// (`11 mg`), so the rest of the object does not reach the message; anything
+/// else as [`render_value`].
+fn render_bounded(v: &Value) -> String {
+    let Some(value) = v.get("value").filter(|value| value.is_number()) else {
+        return render_value(v);
+    };
+    match v
+        .get("code")
+        .or_else(|| v.get("unit"))
+        .and_then(Value::as_str)
+    {
+        Some(unit) => format!("{value} {unit}"),
+        None => value.to_string(),
+    }
 }
 
 /// [reference] `FHIRPath constraint {id} error: {human}` — the wording of
@@ -473,6 +491,32 @@ mod tests {
     }
 
     #[test]
+    fn bound_messages_render_a_quantity_as_value_and_unit() {
+        let ucum = |v: u32| {
+            json!({
+                "value": v, "unit": "milligram",
+                "system": "http://unitsofmeasure.org", "code": "mg",
+                "extension": [{ "url": "http://example.org/x", "valueString": "not in the message" }]
+            })
+        };
+        assert_eq!(
+            msg_max_value(&ucum(10), &ucum(11)),
+            "value '11 mg' is greater than maxValue '10 mg'"
+        );
+        assert_eq!(
+            msg_min_value(
+                &json!({ "value": 1, "unit": "tablet" }),
+                &json!({ "value": 0, "unit": "tablet" })
+            ),
+            "value '0 tablet' is less than minValue '1 tablet'"
+        );
+        assert_eq!(
+            msg_min_value(&json!("2020-01-01"), &json!("2019-12-31")),
+            "value '2019-12-31' is less than minValue '2020-01-01'"
+        );
+    }
+
+    #[test]
     fn serializes_to_conformance_shape() {
         let err = ValidationError::new(
             ErrorKind::UnknownElement,
@@ -500,6 +544,9 @@ mod tests {
             (ErrorKind::ChoiceExcluded, "choice-excluded"),
             (ErrorKind::FixedValue, "fixed-value"),
             (ErrorKind::PatternValue, "pattern-value"),
+            (ErrorKind::MaxLength, "max-length"),
+            (ErrorKind::MinValue, "min-value"),
+            (ErrorKind::MaxValue, "max-value"),
             (ErrorKind::FhirpathConstraint, "fhirpath-constraint"),
             (ErrorKind::TerminologyBinding, "terminology-binding"),
             (ErrorKind::ReferenceTarget, "reference-target"),

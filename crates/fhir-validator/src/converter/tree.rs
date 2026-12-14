@@ -345,9 +345,9 @@ fn apply_element_content(element: &mut Node, ed: &Ed, warnings: &mut Vec<String>
     apply_value_keywords(&mut element.schema, ed, warnings);
 }
 
-/// Binding, constraints, fixed/pattern/maxLength/minValue/maxValue — keywords
-/// that apply to a value wherever the ED lands (plain element, choice branch,
-/// or slice schema).
+/// Binding, constraints, fixed/pattern, maxLength and minValue/maxValue — the
+/// keywords that apply to a value wherever the ED lands (plain element, choice
+/// branch, or slice schema).
 fn apply_value_keywords(schema: &mut FhirSchema, ed: &Ed, _warnings: &mut Vec<String>) {
     if let Some(binding) = &ed.binding
         && let Some(value_set) = &binding.value_set
@@ -358,11 +358,14 @@ fn apply_value_keywords(schema: &mut FhirSchema, ed: &Ed, _warnings: &mut Vec<St
         });
     }
     apply_constraints(schema, &ed.constraint, false);
-    if let Some(max_length) = ed.max_length {
-        schema.max_length = Some(max_length);
-    }
     for (key, value) in &ed.rest {
-        if let Some(rest) = key.strip_prefix("fixed")
+        // A `maxLength` that is not a non-negative integer is ignored rather
+        // than failing the whole conversion.
+        if key == "maxLength" {
+            if let Some(max_length) = value.as_u64() {
+                schema.max_length = Some(max_length);
+            }
+        } else if let Some(rest) = key.strip_prefix("fixed")
             && !rest.is_empty()
             && !key.starts_with('_')
         {

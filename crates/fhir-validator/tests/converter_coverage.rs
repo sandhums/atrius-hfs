@@ -54,7 +54,8 @@ const CONSUMED: &[&str] = &[
     "maxLength",
 ];
 
-/// `fixed[x]` / `pattern[x]` are matched by prefix in `apply_value_keywords`.
+/// `fixed[x]` / `pattern[x]` / `minValue[x]` / `maxValue[x]` are matched by
+/// prefix in `apply_value_keywords`.
 const CONSUMED_PREFIXES: &[&str] = &["fixed", "pattern", "minValue", "maxValue"];
 
 /// Fields present in the corpus that the converter deliberately does not read.

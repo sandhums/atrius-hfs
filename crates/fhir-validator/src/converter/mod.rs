@@ -104,12 +104,10 @@ pub(crate) struct Ed {
     pub short: Option<String>,
     #[serde(default)]
     pub constraint: Vec<EdConstraint>,
-    #[serde(rename = "maxLength")]
-    pub max_length: Option<u64>,
     #[serde(rename = "sliceIsConstraining")]
     pub slice_is_constraining: Option<bool>,
     /// Everything else — scanned for `fixed[x]` / `pattern[x]` /
-    /// `minValue[x]` / `maxValue[x]`.
+    /// `minValue[x]` / `maxValue[x]` / `maxLength`.
     #[serde(flatten)]
     pub rest: serde_json::Map<String, Value>,
 }

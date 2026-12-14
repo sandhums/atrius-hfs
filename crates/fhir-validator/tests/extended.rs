@@ -3,10 +3,12 @@
 //!
 //! These fixtures pin behavior the upstream conformance suite leaves
 //! unspecified: `excluded`, numeric array cardinality messages, fixed/pattern
-//! messages, slicing rules (closed/openAtEnd/ordered/@default, prohibited
-//! `max: 0` slices), slice matchers (`type` / `profile` / `binding` and
-//! extension url/profile/sugar), primitive-extension sidecars (`_field`),
-//! `elementReference` recursion, and required-satisfied-by-choice-branch.
+//! messages, `maxLength` / `minValue` / `maxValue`, slicing rules
+//! (closed/openAtEnd/ordered/@default, prohibited `max: 0` slices),
+//! primitive-extension sidecars (`_field`),
+//! `elementReference` recursion, required-satisfied-by-choice-branch, and
+//! slice matchers (`type` / `profile` / `binding` / `exists` / `extension`,
+//! reslicing).
 //! Same fixture format and exact-match contract as the upstream suite.
 
 mod common;

@@ -117,14 +117,16 @@ pub struct FhirSchema {
     /// equal; extra data keys permitted).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<Value>,
-    /// Maximum string length (`ElementDefinition.maxLength`).
-    #[serde(skip_serializing_if = "Option::is_none", rename = "maxLength")]
+    /// Most characters a string value may have (`ElementDefinition.maxLength`).
+    /// A Helios keyword: FHIR Schema defines none for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_length: Option<u64>,
-    /// Inclusive minimum value (`ElementDefinition.minValue[x]`).
-    #[serde(skip_serializing_if = "Option::is_none", rename = "minValue")]
+    /// Inclusive lower bound (`ElementDefinition.minValue[x]`), in the JSON
+    /// form of the element's type. A Helios keyword, like `max_length`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_value: Option<Value>,
-    /// Inclusive maximum value (`ElementDefinition.maxValue[x]`).
-    #[serde(skip_serializing_if = "Option::is_none", rename = "maxValue")]
+    /// Inclusive upper bound (`ElementDefinition.maxValue[x]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_value: Option<Value>,
     /// Terminology binding. Only `required`-strength bindings are enforced
     /// by default; `extensible` may emit warnings when opted in.
