@@ -80,9 +80,14 @@ The `package-terminology` binary (feature `cli`) writes the same expansions
 as a gzipped JSON pack: `fhirVersion`, the `name@version` list, and each
 expanded ValueSet's url, version, name, and codes. `--bound-by` keeps only
 ValueSets reachable from that package's StructureDefinition bindings,
-including nested `include` / `exclude` value sets. At runtime the core pack
-stays the embedded one; the CLI accepts `hl7.fhir.r4.core@4.0.1` like any
-other package so a caller can put core codes in the file.
+including nested `include` / `exclude` value sets. The CLI accepts
+`hl7.fhir.r4.core@4.0.1` like any other package. List it in
+`HFS_TERMINOLOGY_PACKAGES` after `hl7.terminology.r4` when a FHIR ValueSet
+that includes a THO CodeSystem should expand from the THO codes. The first
+package that defines a CodeSystem URL wins, so core listed first keeps the
+R4 snapshot codes. The embedded pack answers only ValueSets no listed
+package expanded. Core `package.json` declares `fhir-version-list` rather
+than `fhirVersions`; both attach the package to that FHIR version.
 
 ## Library API
 

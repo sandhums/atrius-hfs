@@ -58,7 +58,8 @@ pub struct PackageManifest {
     #[serde(default)]
     pub dependencies: BTreeMap<String, String>,
     /// Declared FHIR versions, e.g. `["4.0.1"]`.
-    #[serde(default)]
+    /// Core packages publish this as `fhir-version-list`; IGs use `fhirVersions`.
+    #[serde(default, alias = "fhir-version-list")]
     pub fhir_versions: Vec<String>,
     #[serde(default)]
     pub canonical: Option<String>,
@@ -101,5 +102,31 @@ mod tests {
         let r = PackageRef::parse("hl7.fhir.r4.core@4.0.1").unwrap();
         assert_eq!(r.name, "hl7.fhir.r4.core");
         assert_eq!(r.version, "4.0.1");
+    }
+
+    #[test]
+    fn reads_core_fhir_version_list() {
+        let manifest: PackageManifest = serde_json::from_str(
+            r#"{
+                "name": "hl7.fhir.r4.core",
+                "version": "4.0.1",
+                "fhir-version-list": ["4.0.1"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.fhir_versions, vec!["4.0.1"]);
+    }
+
+    #[test]
+    fn reads_ig_fhir_versions() {
+        let manifest: PackageManifest = serde_json::from_str(
+            r#"{
+                "name": "hl7.terminology.r4",
+                "version": "7.2.0",
+                "fhirVersions": ["4.0.1"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.fhir_versions, vec!["4.0.1"]);
     }
 }

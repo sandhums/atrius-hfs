@@ -11,7 +11,8 @@ enforcement. The Atrius `fhir-validation` crate and `HFS_PROFILE_MANIFEST` /
 | `HFS_FHIR_PACKAGE_CACHE` | Curated FHIR NPM package cache root |
 | `HFS_FHIR_PACKAGES` | Comma-separated `name@version` packages to overlay (listed packages only; `package.json` deps are not walked) |
 | `HFS_VALIDATION_MODE` | `off` / `log` / `enforce` on create/update/patch/batch/**transaction**/bulk-submit ingest |
-| `HFS_VALIDATION_TERMINOLOGY` | `off` / `embedded` / `remote` / `tiered`. Atrius clinical + NDHM validate use `tiered`: FHIR-core enums from the validator gz pack, everything else (SNOMED, LOINC, NDHM, Atrius) via `HFS_TERMINOLOGY_SERVER`. |
+| `HFS_VALIDATION_TERMINOLOGY` | `off` / `embedded` / `remote` / `tiered`. Atrius clinical + NDHM validate use `tiered`: package expansions first, then the validator gz pack, and SNOMED/LOINC via `HFS_TERMINOLOGY_SERVER`. |
+| `HFS_TERMINOLOGY_PACKAGES` | Extra `name@version` terminology packages. Clinical HFS lists `ndhm.in@6.5.0,hl7.terminology.r4@7.2.0,hl7.fhir.r4.core@4.0.1`, with THO ahead of core. |
 
 See [crates/fhir-validator/docs/packages.md](../crates/fhir-validator/docs/packages.md).
 
@@ -20,10 +21,12 @@ See [crates/fhir-validator/docs/packages.md](../crates/fhir-validator/docs/packa
 Atrius clinical HFS and the NDHM export validator set
 `HFS_VALIDATION_TERMINOLOGY=tiered` with `HFS_VALIDATION_TERMINOLOGY_FAIL=open`.
 
-- FHIR-core enumerated ValueSets (status, gender, category, …) are answered
+- Listed terminology packages answer first. THO is listed before R4 core, so a
+  FHIR ValueSet that includes a THO CodeSystem expands from the THO codes.
+- FHIR-core enumerated ValueSets that no listed package expanded are answered
   from the validator gz pack (`CoreTerminology::member`) with no HTS round trip.
-- ValueSets **not** in that pack — SNOMED, LOINC, RxNorm, UCUM, THO
-  (`marital-status`), NDHM, Atrius — go to `HFS_TERMINOLOGY_SERVER`
+- ValueSets **not** expanded offline — SNOMED, LOINC, RxNorm, UCUM, and any
+  open composition — go to `HFS_TERMINOLOGY_SERVER`
   (`ValueSet/$validate-code`).
 - `open` warns when HTS is unreachable; switch to `closed` in production if
   HTS is a hard dependency.
@@ -37,8 +40,9 @@ return `Ok(true)` and silently accept SNOMED/NDHM bindings.
 from the HL7 spec; mixing custom URLs in would be wiped on the next regen and
 would lie about what “FHIR core” means. Keep Atrius/NDHM in HTS
 (`scripts/import-ndhm-atrius-terminology.py`, `hts import`, or
-`HTS_BOOTSTRAP_DIR`). `HFS_FHIR_PACKAGES` overlays StructureDefinitions only;
-CodeSystem/ValueSet files in the package are ignored for binding checks.
+`HTS_BOOTSTRAP_DIR`). `HFS_FHIR_PACKAGES` overlays StructureDefinitions and
+also contributes that package's closed ValueSet expansions.
+`HFS_TERMINOLOGY_PACKAGES` adds terminology without overlaying profiles.
 
 A second Atrius validator pack is optional later, only if HTS latency or
 offline `$validate` becomes a problem.

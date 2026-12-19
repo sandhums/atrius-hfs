@@ -120,7 +120,9 @@ are compressed when the client sends `Accept-Encoding`.
 
 Offline lookup is the package layers for the request's FHIR version, then
 that version's embedded core pack. The first package that expanded a ValueSet
-answers. Filters and other open compositions are not expanded.
+answers. List `hl7.terminology.r4` before `hl7.fhir.r4.core` when a FHIR
+ValueSet that includes a THO CodeSystem should expand from the THO codes.
+Filters and other open compositions are not expanded.
 
 ## Natural-Language Search
 
