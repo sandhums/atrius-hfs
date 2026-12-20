@@ -1231,7 +1231,7 @@ fn observation_error_kinds_resolving(
     resource: &Value,
     resolution_resources: Vec<Value>,
 ) -> Vec<String> {
-    observation_error_kinds_with(sd, resource, resolution_resources, None)
+    observation_error_kinds_with(sd, resource, resolution_resources, None, &[])
 }
 
 /// As [`observation_error_kinds_resolving`], also choosing the core pack that
@@ -1241,6 +1241,7 @@ fn observation_error_kinds_with(
     resource: &Value,
     resolution_resources: Vec<Value>,
     slice_binding_version: Option<helios_fhir::FhirVersion>,
+    extra_schemas: &[(&str, Value)],
 ) -> Vec<String> {
     use helios_fhir_validator::{
         FhirSchema, SchemaRegistry, UnknownProfilePolicy, ValidationOptions, Validator,
@@ -1265,7 +1266,8 @@ fn observation_error_kinds_with(
                         "elements": {
                             "url": { "type": "code" },
                             "valueString": { "type": "string" },
-                            "valueBoolean": { "type": "boolean" }
+                            "valueBoolean": { "type": "boolean" },
+                            "valueCodeableConcept": { "type": "CodeableConcept" }
                         }
                     }
                 }
@@ -1293,7 +1295,8 @@ fn observation_error_kinds_with(
                 "coding": {
                     "array": true,
                     "elements": { "system": { "type": "code" }, "code": { "type": "code" } }
-                }
+                },
+                "text": { "type": "string" }
             }
         })),
     );
@@ -1307,11 +1310,15 @@ fn observation_error_kinds_with(
         "elements": {
             "url": { "type": "code" },
             "valueString": { "type": "string" },
-            "valueBoolean": { "type": "boolean" }
+            "valueBoolean": { "type": "boolean" },
+            "valueCodeableConcept": { "type": "CodeableConcept" }
         }
     }));
     registry.insert_named("Extension", extension.clone());
     registry.insert_named("http://x/e", extension);
+    for (name, schema) in extra_schemas {
+        registry.insert_named(*name, named(schema.clone()));
+    }
     registry.insert_named(OBS_PROFILE_URL, profile);
 
     let opts = ValidationOptions {
@@ -1474,12 +1481,21 @@ fn a_reslice_of_a_matchable_parent_still_enforces_min() {
 /// `extension('http://x/e').value`; `value_ed` constrains the extension's
 /// `value[x]` with whatever that kind reads (a type, a targetProfile, a binding).
 fn component_sliced_through_extension(kind: &str, value_ed: Value) -> Value {
+    component_sliced_on("http://x/e", kind, value_ed)
+}
+
+/// As [`component_sliced_through_extension`], with the extension canonical
+/// `url` written into both the discriminator and the extension profile.
+fn component_sliced_on(url: &str, kind: &str, value_ed: Value) -> Value {
     observation_profile(vec![
         json!({ "id": "Observation", "path": "Observation" }),
         json!({
             "id": "Observation.component", "path": "Observation.component",
             "slicing": {
-                "discriminator": [{ "type": kind, "path": "extension('http://x/e').value" }],
+                "discriminator": [{
+                    "type": kind,
+                    "path": format!("extension('{url}').value")
+                }],
                 "rules": "open"
             }
         }),
@@ -1491,7 +1507,7 @@ fn component_sliced_through_extension(kind: &str, value_ed: Value) -> Value {
         }),
         json!({ "id": "Observation.component:a.extension:e",
                 "path": "Observation.component.extension", "sliceName": "e", "min": 1,
-                "type": [{ "code": "Extension", "profile": ["http://x/e"] }] }),
+                "type": [{ "code": "Extension", "profile": [url] }] }),
         value_ed,
     ])
 }
@@ -1532,16 +1548,55 @@ fn typed_discriminators_through_an_extension_compile_to_an_extension_step() {
     }
 }
 
+/// `value` and the deprecated `pattern` both read a required binding as the
+/// discriminator when the slice has no fixed or pattern constant. R5 and R6
+/// state that rule; the converter applies it on every version, including when
+/// the path steps through `extension('url')`.
+fn required_binding_through_extension(kind: &str) -> Value {
+    component_sliced_on(
+        CATEGORY_EXT,
+        kind,
+        json!({ "id": "Observation.component:a.extension:e.value[x]",
+                "path": "Observation.component.extension.value[x]",
+                "type": [{ "code": "CodeableConcept" }],
+                "binding": { "strength": "required", "valueSet": ADMINISTRATIVE_GENDER_VS } }),
+    )
+}
+
+/// Present, with the same codes, in the R4, R4B, R5, and R6 terminology packs.
+const ADMINISTRATIVE_GENDER_VS: &str = "http://hl7.org/fhir/ValueSet/administrative-gender";
+const ADMINISTRATIVE_GENDER_SYSTEM: &str = "http://hl7.org/fhir/administrative-gender";
+const CATEGORY_EXT: &str = "https://example.org/fhir/StructureDefinition/category";
+
 #[test]
-fn a_binding_discriminator_through_an_extension_stays_dormant() {
-    // No constant and a required binding is a `binding` matcher, which is not
-    // translated through an extension step. Follow-up, not done.
-    let sd = component_sliced_through_extension(
+fn a_required_binding_through_an_extension_compiles_to_a_binding_step() {
+    for kind in ["value", "pattern"] {
+        let sd = required_binding_through_extension(kind);
+        let (slices, warnings) = component_slices(&sd);
+        assert_eq!(
+            slices["a"]["match"]["type"],
+            json!("binding"),
+            "{kind}: {slices}"
+        );
+        assert_eq!(
+            slices["a"]["match"]["value"][&format!("extension('{CATEGORY_EXT}')")],
+            json!({ "valueCodeableConcept": ADMINISTRATIVE_GENDER_VS }),
+            "{kind}: {slices}"
+        );
+        assert_eq!(slices["a"]["min"], 1, "{kind}: {slices}");
+        assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+    }
+}
+
+#[test]
+fn an_extensible_binding_through_an_extension_stays_dormant() {
+    let sd = component_sliced_on(
+        CATEGORY_EXT,
         "value",
         json!({ "id": "Observation.component:a.extension:e.value[x]",
                 "path": "Observation.component.extension.value[x]",
                 "type": [{ "code": "CodeableConcept" }],
-                "binding": { "strength": "required", "valueSet": "http://x/ValueSet/vs" } }),
+                "binding": { "strength": "extensible", "valueSet": ADMINISTRATIVE_GENDER_VS } }),
     );
     let (slices, warnings) = component_slices(&sd);
     assert!(slices["a"].get("match").is_none(), "{slices}");
@@ -1552,6 +1607,93 @@ fn a_binding_discriminator_through_an_extension_stays_dormant() {
             .any(|w| w.contains("'a'") && w.contains("value@extension(")),
         "{warnings:?}"
     );
+}
+
+#[test]
+fn a_constant_on_an_extension_value_wins_over_its_binding() {
+    let sd = component_sliced_on(
+        CATEGORY_EXT,
+        "pattern",
+        json!({ "id": "Observation.component:a.extension:e.value[x]",
+                "path": "Observation.component.extension.value[x]",
+                "type": [{ "code": "CodeableConcept" }],
+                "binding": { "strength": "required", "valueSet": ADMINISTRATIVE_GENDER_VS },
+                "patternCodeableConcept": {
+                    "coding": [{ "system": ADMINISTRATIVE_GENDER_SYSTEM, "code": "female" }]
+                } }),
+    );
+    let (slices, warnings) = component_slices(&sd);
+    assert_eq!(slices["a"]["match"]["type"], json!("extension"), "{slices}");
+    assert_eq!(
+        slices["a"]["match"]["value"]["url"],
+        json!(CATEGORY_EXT),
+        "{slices}"
+    );
+    assert_eq!(slices["a"]["min"], 1, "{slices}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn a_required_binding_through_an_extension_counts_codes_in_the_value_set() {
+    use helios_fhir::FhirVersion;
+
+    let versions = [
+        #[cfg(feature = "R4")]
+        FhirVersion::R4,
+        #[cfg(feature = "R4B")]
+        FhirVersion::R4B,
+        #[cfg(feature = "R5")]
+        FhirVersion::R5,
+        #[cfg(feature = "R6")]
+        FhirVersion::R6,
+    ];
+    let sd = required_binding_through_extension("value");
+    let extension_schema = json!({
+        "kind": "complex-type", "type": "Extension",
+        "elements": {
+            "url": { "type": "code" },
+            "valueCodeableConcept": { "type": "CodeableConcept" }
+        }
+    });
+    let extra = [(CATEGORY_EXT, extension_schema)];
+    let observation = |url: &str, code: &str| {
+        json!({
+            "resourceType": "Observation",
+            "component": [{
+                "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] },
+                "extension": [{
+                    "url": url,
+                    "valueCodeableConcept": { "coding": [{
+                        "system": ADMINISTRATIVE_GENDER_SYSTEM,
+                        "code": code
+                    }] }
+                }]
+            }]
+        })
+    };
+    let http_ext = CATEGORY_EXT.replacen("https://", "http://", 1);
+    for version in versions {
+        let kinds = |resource: &Value| {
+            observation_error_kinds_with(&sd, resource, Vec::new(), Some(version), &extra)
+        };
+        assert_eq!(
+            kinds(&observation(CATEGORY_EXT, "female")),
+            Vec::<String>::new(),
+            "{version:?}"
+        );
+        assert_eq!(
+            kinds(&observation(CATEGORY_EXT, "not-in-the-value-set")),
+            vec!["slice-cardinality".to_string()],
+            "{version:?}"
+        );
+        // The extension address is exact, scheme included. A code that is in
+        // the value set under the http form of the address is a different extension.
+        assert_eq!(
+            kinds(&observation(&http_ext, "female")),
+            vec!["slice-cardinality".to_string()],
+            "{version:?}"
+        );
+    }
 }
 
 #[test]
@@ -1597,6 +1739,144 @@ fn a_typed_discriminator_through_an_extension_judges_the_extension_value() {
         observation_error_kinds(
             &sd,
             &component(json!({ "extension": [{ "url": "http://x/e", "valueBoolean": true }] }))
+        ),
+        vec!["slice-cardinality".to_string()]
+    );
+}
+
+/// Two profiles whose discriminators walk `extension('https://…')`.
+///
+/// `flag` is a `type` discriminator: the extension value must be a string.
+/// `coded` is a `profile` discriminator: the extension value must conform to
+/// `lab-concept`, a CodeableConcept that requires `coding`. The canonical is
+/// stored and compared as written, so `https://` matches and `http://` does not.
+#[test]
+fn https_extension_profiles_accept_a_match_and_reject_a_miss() {
+    const FLAG: &str = "https://example.org/fhir/StructureDefinition/flag";
+    const CODED: &str = "https://example.org/fhir/StructureDefinition/coded";
+    const LAB: &str = "https://example.org/fhir/StructureDefinition/lab-concept";
+
+    let flag = component_sliced_on(
+        FLAG,
+        "type",
+        json!({ "id": "Observation.component:a.extension:e.value[x]",
+                "path": "Observation.component.extension.value[x]",
+                "type": [{ "code": "string" }] }),
+    );
+    let coded = component_sliced_on(
+        CODED,
+        "profile",
+        json!({ "id": "Observation.component:a.extension:e.value[x]",
+                "path": "Observation.component.extension.value[x]",
+                "type": [{ "code": "CodeableConcept", "profile": [LAB] }] }),
+    );
+
+    let (flag_slices, flag_warnings) = component_slices(&flag);
+    assert_eq!(
+        flag_slices["a"]["match"]["value"][&format!("extension('{FLAG}')")],
+        json!({ "valueString": "string" }),
+        "{flag_slices}"
+    );
+    assert!(flag_warnings.is_empty(), "{flag_warnings:?}");
+    let (coded_slices, coded_warnings) = component_slices(&coded);
+    assert_eq!(
+        coded_slices["a"]["match"]["value"][&format!("extension('{CODED}')")],
+        json!({ "valueCodeableConcept": LAB }),
+        "{coded_slices}"
+    );
+    assert!(coded_warnings.is_empty(), "{coded_warnings:?}");
+
+    let extension = json!({
+        "kind": "complex-type", "type": "Extension",
+        "elements": {
+            "url": { "type": "code" },
+            "valueString": { "type": "string" },
+            "valueBoolean": { "type": "boolean" },
+            "valueCodeableConcept": { "type": "CodeableConcept" }
+        }
+    });
+    // A CodeableConcept that is in the slice only when it carries a coding.
+    let lab = json!({
+        "kind": "complex-type", "type": "CodeableConcept", "derivation": "constraint",
+        "required": ["coding"],
+        "elements": {
+            "coding": {
+                "array": true, "min": 1,
+                "elements": { "system": { "type": "code" }, "code": { "type": "code" } }
+            }
+        }
+    });
+    let extra = [(FLAG, extension.clone()), (CODED, extension), (LAB, lab)];
+
+    let observation = |url: &str, value: Value| {
+        let mut extension = json!({ "url": url });
+        extension
+            .as_object_mut()
+            .unwrap()
+            .extend(value.as_object().unwrap().clone());
+        json!({
+            "resourceType": "Observation",
+            "component": [{
+                "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] },
+                "extension": [extension]
+            }]
+        })
+    };
+    let kinds = |sd: &Value, resource: &Value| {
+        observation_error_kinds_with(sd, resource, Vec::new(), None, &extra)
+    };
+
+    // flag: a string on the https url is in the slice.
+    assert_eq!(
+        kinds(&flag, &observation(FLAG, json!({ "valueString": "yes" }))),
+        Vec::<String>::new()
+    );
+    // The same string under http, or a boolean under https, is not.
+    let http_flag = FLAG.replacen("https://", "http://", 1);
+    assert_eq!(
+        kinds(
+            &flag,
+            &observation(&http_flag, json!({ "valueString": "yes" }))
+        ),
+        vec!["slice-cardinality".to_string()]
+    );
+    assert_eq!(
+        kinds(&flag, &observation(FLAG, json!({ "valueBoolean": true }))),
+        vec!["slice-cardinality".to_string()]
+    );
+    // The scheme is case-sensitive: HTTPS is a different canonical.
+    let upper = FLAG.replacen("https://", "HTTPS://", 1);
+    assert_eq!(
+        kinds(&flag, &observation(&upper, json!({ "valueString": "yes" }))),
+        vec!["slice-cardinality".to_string()]
+    );
+
+    let coding = json!({
+        "valueCodeableConcept": { "coding": [{ "system": "https://example.org/lab", "code": "a" }] }
+    });
+    let text_only = json!({ "valueCodeableConcept": { "text": "not coded" } });
+    // coded: a CodeableConcept that meets lab-concept is in the slice.
+    assert_eq!(
+        kinds(&coded, &observation(CODED, coding)),
+        Vec::<String>::new()
+    );
+    // A CodeableConcept that does not meet it, or the http form of the url, is not.
+    assert_eq!(
+        kinds(&coded, &observation(CODED, text_only)),
+        vec!["slice-cardinality".to_string()]
+    );
+    let http_coded = CODED.replacen("https://", "http://", 1);
+    assert_eq!(
+        kinds(
+            &coded,
+            &observation(
+                &http_coded,
+                json!({
+                    "valueCodeableConcept": {
+                        "coding": [{ "system": "https://example.org/lab", "code": "a" }]
+                    }
+                })
+            )
         ),
         vec!["slice-cardinality".to_string()]
     );
@@ -2105,7 +2385,7 @@ fn a_required_binding_slice_counts_the_items_in_the_value_set() {
         })
     };
     let kinds = |resource: &Value, version| {
-        observation_error_kinds_with(&sd, resource, Vec::new(), version)
+        observation_error_kinds_with(&sd, resource, Vec::new(), version, &[])
     };
     // The value set is expanded from the embedded core pack.
     assert_eq!(

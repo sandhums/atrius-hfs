@@ -36,9 +36,15 @@
 //! `type` and `profile` discriminators become typed [`Match`]
 //! values evaluated at runtime by the engine. Mixed-kind sets (and more than
 //! one typed discriminator) AND together as `type: "all"`. A typed
-//! discriminator may go through `extension('url')` (`extension('u').value`):
-//! the matcher value carries the step as the key `extension('u')`, and the
-//! engine tests the extensions with that url (any one will do).
+//! discriminator, and a `value` / `pattern` discriminator distinguished only
+//! by a required binding, may go through `extension('url')`
+//! (`extension('u').value`): the matcher value carries the step as the key
+//! `extension('u')`, and the engine tests the extensions with that url (any
+//! one will do). The binding rule is the one R5 and R6 state for `value`
+//! (and for the deprecated `pattern`): fixed value, pattern, or required
+//! binding. It is not gated on a FHIR version, so an R4 profile that is
+//! written that way is judged by the same matcher. A constant still wins
+//! over the binding. An extensible or weaker binding does not discriminate.
 //!
 //! `$this` and `resolve()` discriminators read the type the slice ED declares
 //! for the slice root. With `resolve()` the item is the resolved resource, so a
@@ -559,9 +565,6 @@ fn build_position_match((from, to): PositionRange) -> Match {
 /// value, pattern, or required ValueSet binding"; there is no separate binding
 /// discriminator type. A constant, when there is one, wins.
 fn is_distinguished_by_binding(node: &Node, segs: &[DSeg]) -> bool {
-    if segs.iter().any(|s| matches!(s, DSeg::Extension(_))) {
-        return false;
-    }
     resolve_path(node, segs).is_some_and(|(target, _)| {
         constant_of(target).is_none()
             && target

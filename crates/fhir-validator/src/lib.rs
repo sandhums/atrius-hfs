@@ -52,8 +52,8 @@
 //!   from REST). An unresolved reference does not match. The engine never hits
 //!   storage itself. `binding` comes from a `value`/`pattern` discriminator
 //!   whose slice has a required binding and no constant (the R5/R6 definition;
-//!   FHIR has no binding discriminator type). `type` and `profile` paths may
-//!   go through `extension('url')`. An R5/R6 `position` discriminator
+//!   FHIR has no binding discriminator type). `type`, `profile`, and `binding`
+//!   paths may step through `extension('url')`. An R5/R6 `position` discriminator
 //!   (`$this`) becomes a `position` matcher with the slice's index range, derived
 //!   from `min = max` on every slice but the last. A binding matcher that names a
 //!   ValueSet canonical
