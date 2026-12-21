@@ -192,7 +192,7 @@ pub(super) fn apply(root: &mut Node, segments: &[Segment], ed: &Ed, warnings: &m
         }
         // Value-level keywords on the slice ED itself apply to the slice
         // schema (shape/cardinality were consumed above as slice bounds).
-        apply_value_keywords(&mut slice.node.schema, ed, warnings);
+        apply_value_keywords(&mut slice.node.schema, ed, warnings, None);
         return;
     }
 
@@ -342,13 +342,24 @@ fn apply_element_content(element: &mut Node, ed: &Ed, warnings: &mut Vec<String>
             }
         }
     }
-    apply_value_keywords(&mut element.schema, ed, warnings);
+    apply_value_keywords(&mut element.schema, ed, warnings, None);
 }
 
 /// Binding, constraints, fixed/pattern, maxLength and minValue/maxValue — the
 /// keywords that apply to a value wherever the ED lands (plain element, choice
 /// branch, or slice schema).
-fn apply_value_keywords(schema: &mut FhirSchema, ed: &Ed, _warnings: &mut Vec<String>) {
+///
+/// `choice_branch` is `Some((type, branch name))` when the ED is a multi-type
+/// `foo[x]` being copied onto one branch. A `minValue[x]` / `maxValue[x]` then
+/// lands only on the branch whose type matches the keyword suffix; the engine
+/// compares JSON kinds, so a date bound on a string branch would reject a
+/// string that looks like a date (#3926).
+fn apply_value_keywords(
+    schema: &mut FhirSchema,
+    ed: &Ed,
+    warnings: &mut Vec<String>,
+    choice_branch: Option<(&str, &str)>,
+) {
     if let Some(binding) = &ed.binding
         && let Some(value_set) = &binding.value_set
     {
@@ -378,15 +389,43 @@ fn apply_value_keywords(schema: &mut FhirSchema, ed: &Ed, _warnings: &mut Vec<St
         } else if let Some(rest) = key.strip_prefix("minValue")
             && !rest.is_empty()
             && !key.starts_with('_')
+            && bound_applies_to_choice_branch(rest, choice_branch, key, ed, warnings)
         {
             schema.min_value = Some(value.clone());
         } else if let Some(rest) = key.strip_prefix("maxValue")
             && !rest.is_empty()
             && !key.starts_with('_')
+            && bound_applies_to_choice_branch(rest, choice_branch, key, ed, warnings)
         {
             schema.max_value = Some(value.clone());
         }
     }
+}
+
+/// Whether a `minValue[x]` / `maxValue[x]` keyword belongs on this schema.
+/// Plain elements and explicit choice-branch slices (`value[x]:valueDateTime`)
+/// take every bound, and so does a choice that lists one type. A multi-type
+/// choice copies the bound only onto the branch whose type matches the
+/// suffix (`DateTime` → `dateTime`; `Quantity` → `Quantity`, `Age`,
+/// `Duration` and the other Quantity-derived types).
+fn bound_applies_to_choice_branch(
+    suffix: &str,
+    choice_branch: Option<(&str, &str)>,
+    key: &str,
+    ed: &Ed,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some((type_code, branch_name)) = choice_branch else {
+        return true;
+    };
+    if keyword_type_matches(suffix, type_code) {
+        return true;
+    }
+    warnings.push(format!(
+        "{}: {key} dropped from {branch_name} (type {type_code})",
+        ed.path
+    ));
+    false
 }
 
 /// Carry FHIRPath constraints. On non-root elements the ubiquitous inherited
@@ -415,7 +454,12 @@ pub(super) fn apply_constraints(schema: &mut FhirSchema, constraints: &[EdConstr
 }
 
 /// Expand `foo[x]`: parent gets a `choices` declarer plus one branch element
-/// per type, each carrying the value-level keywords of the `[x]` ED.
+/// per type. Binding, constraints and maxLength are copied to every branch;
+/// `minValue[x]` / `maxValue[x]` land only on the matching type.
+/// A `fixed[x]` / `pattern[x]` on a multi-type choice keeps only the branches
+/// of its own type ([`types_left_by_a_fixed_value`]).
+/// An ED without `type` (the types are inherited) narrows nothing: its
+/// keywords land on the declarer and apply to the branch that is present.
 fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<String>) {
     if ed.max.as_deref() == Some("0") {
         push_unique(&mut parent.schema.excluded, base_name);
@@ -425,8 +469,22 @@ fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<
         push_unique(&mut parent.schema.required, base_name);
     }
 
+    // No `type` on the ED: a differential that constrains the choice without
+    // restating the types it inherits. The branches are unknown here, so the
+    // value-level keywords go on the declarer, which the engine joins to
+    // whichever branch the data carries. No `choices` list is written: an
+    // empty one would exclude every branch (#4007).
+    if ed.types.is_empty() {
+        let declarer = parent
+            .children
+            .entry(base_name.to_string())
+            .or_insert_with(|| Node::new(base_name.to_string()));
+        apply_value_keywords(&mut declarer.schema, ed, warnings, None);
+        return;
+    }
+
     let mut branch_names = Vec::new();
-    for t in &ed.types {
+    for t in types_left_by_a_fixed_value(base_name, ed, warnings) {
         let code = t.effective_code();
         let branch_name = format!("{base_name}{}", capitalize(&code));
         branch_names.push(branch_name.clone());
@@ -434,8 +492,8 @@ fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<
         let branch = parent
             .children
             .entry(branch_name.clone())
-            .or_insert_with(|| Node::new(branch_name));
-        branch.schema.type_ = Some(code);
+            .or_insert_with(|| Node::new(branch_name.clone()));
+        branch.schema.type_ = Some(code.clone());
         branch.schema.choice_of = Some(base_name.to_string());
         // A profile discriminator reads `type.profile` off the branch. A
         // choice element (`value[x]`) is the usual place an extension value
@@ -446,7 +504,10 @@ fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<
         if !t.target_profile.is_empty() {
             branch.schema.refers = Some(t.target_profile.clone());
         }
-        apply_value_keywords(&mut branch.schema, ed, warnings);
+        // A choice that lists one type has no other branch a bound could
+        // misjudge, so it keeps every bound, as a plain element does.
+        let choice_branch = (ed.types.len() > 1).then_some((code.as_str(), branch_name.as_str()));
+        apply_value_keywords(&mut branch.schema, ed, warnings, choice_branch);
     }
 
     let declarer = parent
@@ -465,6 +526,64 @@ fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<
     }
 }
 
+/// The types of a `foo[x]` ED that its `fixed[x]` / `pattern[x]` leaves open.
+///
+/// A fixed or pattern value has a type of its own, so on a choice that lists
+/// several types it also fixes the type: a value of another type can never
+/// satisfy it. Those branches are left out of the choice, which reports them
+/// as an excluded choice instead of as a pattern mismatch against a value of
+/// another type (#4008). When no listed type matches the keyword, every
+/// branch is kept and judged by the keyword as before.
+fn types_left_by_a_fixed_value<'a>(
+    base_name: &str,
+    ed: &'a Ed,
+    warnings: &mut Vec<String>,
+) -> Vec<&'a super::EdType> {
+    let all: Vec<&super::EdType> = ed.types.iter().collect();
+    if all.len() < 2 {
+        return all;
+    }
+    let Some((key, suffix)) = ed.rest.keys().find_map(|key| {
+        if key.starts_with('_') {
+            return None;
+        }
+        key.strip_prefix("fixed")
+            .or_else(|| key.strip_prefix("pattern"))
+            .filter(|suffix| !suffix.is_empty())
+            .map(|suffix| (key, suffix))
+    }) else {
+        return all;
+    };
+    let (kept, left_out): (Vec<_>, Vec<_>) = all
+        .iter()
+        .copied()
+        .partition(|t| keyword_type_matches(suffix, &t.effective_code()));
+    if kept.is_empty() {
+        return all;
+    }
+    for t in left_out {
+        let code = t.effective_code();
+        warnings.push(format!(
+            "{}: {key} leaves {base_name}{} (type {code}) out of the choice",
+            ed.path,
+            capitalize(&code)
+        ));
+    }
+    kept
+}
+
+/// Whether a value keyword suffix (`String` in `patternString`, `Quantity` in
+/// `minValueQuantity`) names the type `code`. The Quantity-derived types have no keyword of
+/// their own and take a `Quantity` value.
+fn keyword_type_matches(suffix: &str, code: &str) -> bool {
+    suffix == capitalize(code)
+        || (suffix == "Quantity"
+            && matches!(
+                code,
+                "Age" | "Count" | "Distance" | "Duration" | "SimpleQuantity" | "MoneyQuantity"
+            ))
+}
+
 /// What [`finalize`] carries down the tree: the warning sink and the
 /// conversion options that reach matcher building. One pointer-sized argument,
 /// so the stack-depth bound below is unaffected.
@@ -478,7 +597,11 @@ pub(super) struct FinalizeCx<'a> {
 /// The schema stays on the heap from the node to the returned box: a frame
 /// of this function is on the stack once per id segment and twice per slice
 /// segment, so [`MAX_ID_SEGMENTS`] bounds the stack only while a frame is
-/// small.
+/// small. It keeps just the recursion; the work between the recursive calls
+/// is done by out-of-line helpers, whose locals are off the stack again before
+/// the next level begins. Debug builds give every local its own slot, so the
+/// test that converts the deepest id on half a worker stack fails on Windows
+/// first when this frame grows.
 pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSchema>> {
     let Node {
         element_name: _,
@@ -499,23 +622,14 @@ pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSc
 
     // Slices on this node (non-sugar) become a slicing definition.
     if !slices.is_empty() {
-        let sugar: Vec<&String> = slices
-            .iter()
-            .filter(|(_, s)| s.extension_profile.is_some())
-            .map(|(n, _)| n)
-            .collect();
-        debug_assert!(
-            sugar.is_empty(),
-            "extension-sugar slices are lifted by the parent"
-        );
-        let slicing = super::slicing::build_slicing(
+        debug_assert_no_sugar(&slices);
+        if let Some(slicing) = super::slicing::build_slicing(
             slices,
             &discriminators,
             slicing_rules,
             slicing_ordered,
             cx,
-        );
-        if let Some(slicing) = slicing {
+        ) {
             schema.slicing = Some(slicing);
         }
     }
@@ -526,38 +640,110 @@ pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSc
     for (name, mut child) in children {
         // Extension sugar: slices on an extension child with a type profile
         // become entries in *this* schema's `extensions` map.
-        if matches!(
-            child.element_name.as_str(),
-            "extension" | "modifierExtension"
-        ) {
-            let mut remaining: IndexMap<String, SliceNode> = IndexMap::new();
-            for (slice_name, slice) in std::mem::take(&mut child.slices) {
-                match &slice.extension_profile {
-                    Some(profile) => {
-                        let mut entry = finalize(slice.node, cx).unwrap_or_default();
-                        entry.url = Some(profile.clone());
-                        entry.min = slice.min;
-                        entry.max = slice.max;
-                        schema
-                            .extensions
-                            .get_or_insert_with(IndexMap::new)
-                            .insert(slice_name, Arc::from(entry));
-                    }
-                    None => {
-                        remaining.insert(slice_name, slice);
-                    }
-                }
-            }
-            child.slices = remaining;
+        for (node, sugar) in take_extension_sugar(&mut child) {
+            let entry = finalize(node, cx);
+            insert_extension(&mut schema, sugar, entry);
         }
         if let Some(child_schema) = finalize(child, cx) {
-            elements.insert(name, Arc::from(child_schema));
+            insert_element(&mut elements, name, child_schema);
         }
     }
+    finish(schema, elements)
+}
+
+/// Extension-sugar slices are lifted by the parent, so none may reach
+/// [`super::slicing::build_slicing`].
+#[inline(never)]
+fn debug_assert_no_sugar(slices: &IndexMap<String, SliceNode>) {
+    debug_assert!(
+        slices.values().all(|s| s.extension_profile.is_none()),
+        "extension-sugar slices are lifted by the parent"
+    );
+}
+
+/// An extension-sugar slice's entry fields, boxed so that a pointer moves
+/// through [`finalize`]'s frame.
+struct Sugar {
+    slice_name: String,
+    profile: String,
+    min: Option<u64>,
+    max: Option<u64>,
+}
+
+/// Take the extension-sugar slices (those with a type profile) off an
+/// `extension`/`modifierExtension` child, leaving its other slices in place.
+#[inline(never)]
+fn take_extension_sugar(child: &mut Node) -> Vec<(Node, Box<Sugar>)> {
+    if !matches!(
+        child.element_name.as_str(),
+        "extension" | "modifierExtension"
+    ) {
+        return Vec::new();
+    }
+    let mut sugar = Vec::new();
+    let mut remaining: IndexMap<String, SliceNode> = IndexMap::new();
+    for (slice_name, slice) in std::mem::take(&mut child.slices) {
+        match slice.extension_profile {
+            Some(profile) => sugar.push((
+                slice.node,
+                Box::new(Sugar {
+                    slice_name,
+                    profile,
+                    min: slice.min,
+                    max: slice.max,
+                }),
+            )),
+            None => {
+                remaining.insert(slice_name, slice);
+            }
+        }
+    }
+    child.slices = remaining;
+    sugar
+}
+
+/// Record a finalized extension-sugar slice in `schema.extensions`.
+#[inline(never)]
+#[expect(
+    clippy::boxed_local,
+    reason = "boxed so that finalize's frame holds a pointer, not the fields"
+)]
+fn insert_extension(schema: &mut FhirSchema, sugar: Box<Sugar>, entry: Option<Box<FhirSchema>>) {
+    let Sugar {
+        slice_name,
+        profile,
+        min,
+        max,
+    } = *sugar;
+    let mut entry = entry.unwrap_or_default();
+    entry.url = Some(profile);
+    entry.min = min;
+    entry.max = max;
+    schema
+        .extensions
+        .get_or_insert_with(IndexMap::new)
+        .insert(slice_name, Arc::from(entry));
+}
+
+#[inline(never)]
+fn insert_element(
+    elements: &mut IndexMap<String, Arc<FhirSchema>>,
+    name: String,
+    schema: Box<FhirSchema>,
+) {
+    elements.insert(name, Arc::from(schema));
+}
+
+/// Attach the finalized children, then prune the schema if nothing was
+/// recorded on it.
+#[inline(never)]
+fn finish(
+    mut schema: Box<FhirSchema>,
+    elements: IndexMap<String, Arc<FhirSchema>>,
+) -> Option<Box<FhirSchema>> {
     if !elements.is_empty() {
         schema.elements = Some(elements);
     }
-
     if is_empty(&schema) {
         None
     } else {

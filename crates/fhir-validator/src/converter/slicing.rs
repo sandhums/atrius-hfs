@@ -105,6 +105,14 @@ fn can_match(name: &str, slices: &IndexMap<String, PendingSlice>) -> bool {
     }
 }
 
+/// Turn a node's slices into its slicing definition.
+///
+/// This frame is on the stack once per slice segment of an element id, between
+/// two [`finalize`] frames, so [`super::tree::MAX_ID_SEGMENTS`] bounds the stack
+/// only while it is small. It keeps just the recursion into [`finalize`]; the
+/// matcher building, the warning text and each [`Slice`] are made in the
+/// out-of-line helpers below, whose locals are off the stack again before the
+/// next level begins.
 pub(super) fn build_slicing(
     slices: IndexMap<String, SliceNode>,
     discriminators: &[EdDiscriminator],
@@ -112,8 +120,55 @@ pub(super) fn build_slicing(
     ordered: Option<bool>,
     cx: &mut FinalizeCx<'_>,
 ) -> Option<Slicing> {
-    let is_ordered = ordered == Some(true);
-    let positions = position_ranges_for(&slices, discriminators, cx.warnings);
+    let pending = pending_slices(
+        slices,
+        discriminators,
+        ordered == Some(true),
+        cx.options,
+        cx.warnings,
+    );
+    let mut out: IndexMap<String, Slice> = IndexMap::new();
+    for (node, head) in pending {
+        warn_if_unmatchable(&head, discriminators, cx.warnings);
+        let schema = finalize(node, cx);
+        insert_slice(&mut out, head, schema);
+    }
+
+    if out.is_empty() {
+        return None;
+    }
+    Some(Slicing {
+        slices: out,
+        rules,
+        ordered,
+    })
+}
+
+/// Everything [`build_slicing`] decides about a slice besides its schema.
+/// Boxed so that a pointer, not these fields, moves through its frame.
+struct SliceHead {
+    name: String,
+    min: Option<u64>,
+    max: Option<u64>,
+    match_: Option<Match>,
+    order: Option<u64>,
+    reslice: Option<String>,
+    slice_is_constraining: Option<bool>,
+    /// Whether the engine can ever put an item in this slice.
+    matchable: bool,
+}
+
+/// Build each slice's matcher and decide whether it can match, returning the
+/// slice nodes still to finalize, in order.
+#[inline(never)]
+fn pending_slices(
+    slices: IndexMap<String, SliceNode>,
+    discriminators: &[EdDiscriminator],
+    is_ordered: bool,
+    options: super::ConvertOptions,
+    warnings: &mut Vec<String>,
+) -> Vec<(Node, Box<SliceHead>)> {
+    let positions = position_ranges_for(&slices, discriminators, warnings);
 
     // Pass 1: each slice's own matcher. Whether a slice can match may depend
     // on its reslice parent, so `min` is decided only once all are built.
@@ -134,7 +189,7 @@ pub(super) fn build_slicing(
             discriminators,
             reslice.is_some(),
             positions.get(&name).copied(),
-            cx.options,
+            options,
         );
         pending.insert(
             name,
@@ -156,57 +211,90 @@ pub(super) fn build_slicing(
         .map(|name| can_match(name, &pending))
         .collect();
 
-    let mut out: IndexMap<String, Slice> = IndexMap::new();
-    for (position, ((name, slice), matchable)) in pending.into_iter().zip(matchable).enumerate() {
-        let PendingSlice {
-            node,
-            min,
-            max,
-            match_,
-            reslice,
-            slice_is_constraining,
-        } = slice;
-
-        if !matchable {
-            cx.warnings.push(match &reslice {
-                Some(parent) => format!(
-                    "slice '{name}': reslice of '{parent}', which has no match to build on; \
-                     slice kept without min"
-                ),
-                None => format!(
-                    "slice '{name}': discriminator(s) {:?} not translatable to a match; \
-                     slice kept without match or min",
-                    discriminators
-                        .iter()
-                        .map(|d| format!("{}@{}", d.type_, d.path))
-                        .collect::<Vec<_>>()
-                ),
-            });
-        }
-
-        let schema = finalize(node, cx);
-        out.insert(
-            name,
-            Slice {
-                min: if matchable { min } else { None },
+    pending
+        .into_iter()
+        .zip(matchable)
+        .enumerate()
+        .map(|(position, ((name, slice), matchable))| {
+            let PendingSlice {
+                node,
+                min,
+                max,
+                match_,
+                reslice,
+                slice_is_constraining,
+            } = slice;
+            let head = SliceHead {
+                name,
+                min,
                 max,
                 match_,
                 order: is_ordered.then_some(position as u64),
                 reslice,
                 slice_is_constraining,
-                schema: schema.map(Arc::from),
-            },
-        );
-    }
+                matchable,
+            };
+            (node, Box::new(head))
+        })
+        .collect()
+}
 
-    if out.is_empty() {
-        return None;
+/// Warn about a slice that keeps no `min` because nothing can match it.
+#[inline(never)]
+fn warn_if_unmatchable(
+    head: &SliceHead,
+    discriminators: &[EdDiscriminator],
+    warnings: &mut Vec<String>,
+) {
+    if head.matchable {
+        return;
     }
-    Some(Slicing {
-        slices: out,
-        rules,
-        ordered,
-    })
+    let name = &head.name;
+    warnings.push(match &head.reslice {
+        Some(parent) => format!(
+            "slice '{name}': reslice of '{parent}', which has no match to build on; \
+             slice kept without min"
+        ),
+        None => format!(
+            "slice '{name}': discriminator(s) {:?} not translatable to a match; \
+             slice kept without match or min",
+            discriminators
+                .iter()
+                .map(|d| format!("{}@{}", d.type_, d.path))
+                .collect::<Vec<_>>()
+        ),
+    });
+}
+
+/// Add a finalized slice to the slicing being built.
+#[inline(never)]
+fn insert_slice(
+    out: &mut IndexMap<String, Slice>,
+    head: Box<SliceHead>,
+    schema: Option<Box<crate::schema::FhirSchema>>,
+) {
+    let SliceHead {
+        name,
+        min,
+        max,
+        match_,
+        order,
+        reslice,
+        slice_is_constraining,
+        matchable,
+    } = *head;
+    out.insert(
+        name,
+        Slice {
+            min: if matchable { min } else { None },
+            max,
+            match_,
+            order,
+            reslice,
+            slice_is_constraining,
+            schema: schema.map(Arc::from),
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------

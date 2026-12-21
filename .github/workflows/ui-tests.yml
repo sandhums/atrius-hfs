@@ -46,6 +46,10 @@ jobs:
     # Linux only: the pool also has Windows runners where dtolnay/rust-toolchain
     # fails (it runs through bash/WSL), and the Playwright image is Linux.
     runs-on: [self-hosted, Linux]
+    # Not for a pull request from a fork: the self-hosted agents keep their
+    # home directory, toolchain and checkout between jobs, and tag runs build
+    # the release on them. See the note on `test-rust` in ci.yml.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -158,6 +162,10 @@ jobs:
     name: Build HFS (multi-version + ui)
     if: github.repository_owner == 'HeliosSoftware'
     runs-on: [self-hosted, Linux]
+    # Not for a pull request from a fork: the self-hosted agents keep their
+    # home directory, toolchain and checkout between jobs, and tag runs build
+    # the release on them. See the note on `test-rust` in ci.yml.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -205,6 +213,8 @@ jobs:
     if: github.repository_owner == 'HeliosSoftware'
     needs: ui-multiversion-build
     runs-on: [self-hosted, Linux]
+    # Not for a pull request from a fork, as for the build it needs.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:

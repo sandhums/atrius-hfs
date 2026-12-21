@@ -1371,12 +1371,19 @@ async fn create_postgres_backend(
     };
     backend_config.fhir_version = config.default_fhir_version;
     backend_config.data_dir = config.data_dir.clone();
+    backend_config.sof_multitable_prefilter = config.sof_multitable_prefilter;
+    backend_config.sof_decorrelate = config.sof_pg_decorrelate;
     backend_config.sof_scalar_foreach_fusion = config.sof_pg_scalar_foreach_fusion;
     if let Some(message) = count_budget_race_warning(&backend_config, config.request_timeout) {
         warn!("{message}");
     }
 
-    Ok(PostgresBackend::new(backend_config).await?)
+    Ok(PostgresBackend::new(backend_config)
+        .await?
+        .with_bulk_submit_receipt_mode(config.bulk_submit.parsed_receipt_mode())
+        .with_bulk_submit_record_changes(config.bulk_submit.record_changes)
+        .with_bulk_submit_chunked_purge(config.bulk_submit.chunked_purge)
+        .with_skip_null_purge_updates(config.bulk_submit.skip_null_purge_updates))
 }
 
 /// Maps a PostgreSQL pool snapshot onto the `/metrics` pool gauges (#1907).
@@ -1477,6 +1484,7 @@ fn create_sqlite_backend(config: &ServerConfig) -> anyhow::Result<SqliteBackend>
     let backend_config = SqliteBackendConfig {
         fhir_version: config.default_fhir_version,
         data_dir: config.data_dir.clone(),
+        sof_multitable_prefilter: config.sof_multitable_prefilter,
         ..Default::default()
     };
 
@@ -2344,6 +2352,16 @@ async fn main() -> anyhow::Result<()> {
         for error in &errors {
             eprintln!("Configuration error: {}", error);
         }
+        std::process::exit(1);
+    }
+
+    // The key $bulk-submit fetch credentials are sealed under at rest
+    // (GHSA-g93p-8hm6-4f25), installed before any handler or worker can store
+    // or claim a manifest. `validate()` has already refused unusable material.
+    if let Err(error) = helios_persistence::core::bulk_submit_secrets::configure(
+        config.bulk_submit.secrets_key.as_deref(),
+    ) {
+        eprintln!("Configuration error: HFS_BULK_SUBMIT_SECRETS_KEY {error}");
         std::process::exit(1);
     }
 
@@ -3419,6 +3437,21 @@ where
     }))
 }
 
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mongodb",
+    feature = "elasticsearch"
+))]
+fn reindex_env_flag(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
 /// Attaches the audit sink to a reindex driver and hands back a shared handle.
 /// Used by both the standalone and composite ops bundles; the S3-only build has
 /// no reindex target and so never calls it.
@@ -3432,6 +3465,9 @@ fn wire_reindex(
     op: ReindexOperation,
     audit_state: Option<&Arc<AuditMiddlewareState>>,
 ) -> Arc<ReindexOperation> {
+    let op = op
+        .with_estimate_total(reindex_env_flag("HFS_REINDEX_ESTIMATE_TOTAL"))
+        .with_time_scoped_parallel(reindex_env_flag("HFS_REINDEX_TIME_SCOPED_PARALLEL"));
     let op = match audit_state {
         Some(state) => op.with_audit(
             Arc::clone(&state.sink),
@@ -3670,6 +3706,42 @@ fn spawn_export_workers<Dp>(
     );
 }
 
+/// Refuses `HFS_BULK_SUBMIT_RECEIPT_MODE=errors_only` when an Elasticsearch
+/// composite would rely on post-ingest receipt scanning (`defer_indexing=true`
+/// with no automatic reindex hook): `CompositeSubmitJobs::sync_ingested` reads
+/// stored `success` receipts, so `errors_only` would leave ingested resources
+/// unindexed in Elasticsearch.
+#[cfg(any(
+    test,
+    all(
+        feature = "elasticsearch",
+        any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mongodb",
+            feature = "s3"
+        )
+    )
+))]
+fn validate_composite_receipt_mode(
+    cfg: &helios_rest::config::BulkSubmitConfig,
+    has_reindex_hook: bool,
+) -> anyhow::Result<()> {
+    if cfg.enabled
+        && cfg.defer_indexing
+        && !has_reindex_hook
+        && cfg.parsed_receipt_mode() == helios_persistence::core::BulkSubmitReceiptMode::ErrorsOnly
+    {
+        anyhow::bail!(
+            "HFS_BULK_SUBMIT_RECEIPT_MODE=errors_only cannot be used on an Elasticsearch \
+             composite with HFS_BULK_SUBMIT_DEFER_INDEXING=true and no automatic reindex hook: \
+             post-ingest Elasticsearch sync reads stored success receipts. Set \
+             HFS_BULK_SUBMIT_RECEIPT_MODE=all or HFS_BULK_SUBMIT_DEFER_INDEXING=false."
+        );
+    }
+    Ok(())
+}
+
 /// Picks the `$bulk-submit` job store for a primary + Elasticsearch composite.
 ///
 /// The raw primary never feeds Elasticsearch, so by default the store is
@@ -3716,10 +3788,12 @@ fn composite_submit_jobs(
     search_targets: Vec<Arc<dyn helios_persistence::search::ReindexTarget>>,
     cfg: &helios_rest::config::BulkSubmitConfig,
     has_reindex_hook: bool,
-) -> Arc<dyn BulkSubmitJobStore> {
+) -> anyhow::Result<Arc<dyn BulkSubmitJobStore>> {
     use helios_persistence::composite::{
         CompositeSubmitJobs, IndexingSubmitJobs, IngestIndexSink, IngestIndexSinkConfig,
     };
+
+    validate_composite_receipt_mode(cfg, has_reindex_hook)?;
 
     if !cfg.defer_indexing {
         // Search is offloaded to Elasticsearch here (this fn is the ES-composite
@@ -3746,19 +3820,23 @@ fn composite_submit_jobs(
             Arc::new(CompositeSubmitJobs::new(primary, composite));
         // With a hook, what the index rejects is rebuilt by the deferred
         // reindex, so it is reported as a warning rather than a failure (#1666).
-        Arc::new(IndexingSubmitJobs::new(inner, sink).with_automatic_reindex(has_reindex_hook))
+        Ok(Arc::new(
+            IndexingSubmitJobs::new(inner, sink).with_automatic_reindex(has_reindex_hook),
+        ))
     } else if has_reindex_hook {
         info!(
             "Bulk submit defers indexing (DEFER_INDEXING=true); Elasticsearch is rebuilt \
              per type after each manifest, and rollbacks are mirrored to it"
         );
-        Arc::new(CompositeSubmitJobs::new(primary, composite).with_ingest_sync(false))
+        Ok(Arc::new(
+            CompositeSubmitJobs::new(primary, composite).with_ingest_sync(false),
+        ))
     } else {
         info!(
             "Bulk submit syncs each finished manifest into Elasticsearch (no reindex hook); \
              set DEFER_INDEXING=false to index batch by batch instead"
         );
-        Arc::new(CompositeSubmitJobs::new(primary, composite))
+        Ok(Arc::new(CompositeSubmitJobs::new(primary, composite)))
     }
 }
 
@@ -4170,6 +4248,16 @@ fn spawn_submit_workers(
     if skip_unchanged {
         info!("Bulk submit skips resources whose content is identical to the stored version");
     }
+    let receipt_mode = cfg.parsed_receipt_mode();
+    if receipt_mode != helios_persistence::core::BulkSubmitReceiptMode::All {
+        info!(receipt_mode = %receipt_mode, "Bulk submit receipt persistence mode configured");
+    }
+    let record_changes = cfg.record_changes;
+    if !record_changes {
+        info!(
+            "Bulk submit rollback change recording disabled (HFS_BULK_SUBMIT_RECORD_CHANGES=false)"
+        );
+    }
     // #945 L3: the rebuild after a manifest covers what the manifest wrote,
     // not its types tenant-wide.
     let reindex_scoping = helios_persistence::core::DeferredReindexScoping {
@@ -4254,6 +4342,8 @@ fn spawn_submit_workers(
                     .with_batch_writers(batch_writers)
                     .with_max_line_bytes(max_line_bytes)
                     .with_skip_unchanged(skip_unchanged)
+                    .with_receipt_mode(receipt_mode)
+                    .with_record_changes(record_changes)
                     .with_shutdown(shutdown.clone());
             if let Some(validator) = ingest_validator {
                 worker = worker.with_ingest_validator(validator);
@@ -4520,7 +4610,7 @@ async fn start_sqlite_elasticsearch(
         vec![es.clone()],
         &config.bulk_submit,
         reindex_hook.is_some(),
-    );
+    )?;
     let submit_bundle = build_bulk_submit(
         &config,
         submit_jobs,
@@ -4893,7 +4983,7 @@ async fn start_postgres_elasticsearch(
         vec![es.clone()],
         &config.bulk_submit,
         reindex_hook.is_some(),
-    );
+    )?;
     let submit_bundle = build_bulk_submit(
         &config,
         submit_jobs,
@@ -5152,7 +5242,7 @@ async fn start_mongodb_elasticsearch(
         vec![es.clone()],
         &config.bulk_submit,
         reindex_hook.is_some(),
-    );
+    )?;
     let submit_bundle = build_bulk_submit(
         &config,
         submit_jobs,
@@ -5635,7 +5725,7 @@ async fn start_s3_elasticsearch(
             vec![es.clone()],
             &config.bulk_submit,
             reindex_hook.is_some(),
-        );
+        )?;
         build_bulk_submit(
             &config,
             submit_jobs,
@@ -7723,7 +7813,8 @@ mod tests {
                 Vec::new(),
                 &cfg,
                 true,
-            );
+            )
+            .unwrap();
 
             // No ingest needed: SQLite treats a create that is already gone
             // as reverted, which is all the wrapper needs to mirror it.
@@ -7740,6 +7831,34 @@ mod tests {
                  the raw primary"
             );
         }
+    }
+
+    #[test]
+    fn validate_composite_receipt_mode_rejects_deferred_sync_without_reindex_hook() {
+        let mut cfg = helios_rest::config::BulkSubmitConfig {
+            enabled: true,
+            defer_indexing: true,
+            receipt_mode: "errors_only".to_string(),
+            ..Default::default()
+        };
+        let err = validate_composite_receipt_mode(&cfg, false)
+            .expect_err("errors_only + defer_indexing + no reindex hook must be refused");
+        assert!(
+            err.to_string()
+                .contains("HFS_BULK_SUBMIT_RECEIPT_MODE=errors_only")
+        );
+
+        // With an automatic reindex hook, deferred rebuild uses type/time scoping.
+        assert!(validate_composite_receipt_mode(&cfg, true).is_ok());
+
+        // With index-during-ingest (`defer_indexing=false`), sink does not scan receipts.
+        cfg.defer_indexing = false;
+        assert!(validate_composite_receipt_mode(&cfg, false).is_ok());
+
+        // With default `all`, post-ingest sync works even without a reindex hook.
+        cfg.defer_indexing = true;
+        cfg.receipt_mode = "all".to_string();
+        assert!(validate_composite_receipt_mode(&cfg, false).is_ok());
     }
 
     // ── Tenant purge with bulk export disabled (#3184) ──────────
