@@ -2,10 +2,17 @@
 //!
 //! Discriminator paths are the FHIR "restricted FHIRPath" subset: dotted
 //! element selections, `$this`, `extension('url')`, `ofType(Type)`, and
-//! `resolve()`. `resolve()` is compiled to `resolve-ref` and evaluated
-//! against the instance graph already in hand (`contained`, Bundle entries)
-//! plus any `ValidationOptions::resolution_resources` the caller prefetched
-//! from a tenant store. The converter never performs I/O.
+//! `resolve()`. The converter never performs I/O.
+//!
+//! `resolve()` and required-binding discriminators need data that is not in the
+//! resource: the referenced resource, a ValueSet expansion. Each is translated
+//! only when its [`super::ConvertOptions`] flag is on. `resolve()` (flag
+//! `resolve_matchers`) compiles to `resolve-ref`, evaluated against the
+//! instance graph (`contained`, Bundle entries) plus any
+//! `ValidationOptions::resolution_resources` the caller prefetched. A
+//! required-binding `value`/`pattern` (flag `binding_matchers`) compiles to a
+//! `binding` matcher, expanded through the options' terminology source. With
+//! the flag off the slice gets no matcher and no `min`, with a warning.
 //!
 //! A `value`/`pattern` discriminator at path `P` becomes a partial-match
 //! pattern built from the `fixed[x]`/`pattern[x]` constant found at `P`
@@ -13,7 +20,8 @@
 //! traverse `extension('url')` compile to a dedicated `extension` matcher
 //! instead (array containment is not expressible as a plain pattern).
 //! Discriminator paths whose constants overlap (`system` next to
-//! `system.value`) produce a slice with no match and no minimum (#3403).
+//! `system.value`) produce a slice with no match and no minimum, with a
+//! warning (#3403).
 //!
 //! `exists` discriminators compile to an `exists` matcher: expected
 //! presence/absence per path, read from the slice differential (`min >= 1`
@@ -475,7 +483,14 @@ fn find_extension_slice<'a>(ext: &'a super::tree::Node, url: &str) -> Option<&'a
 // ---------------------------------------------------------------------------
 
 /// Build a match from discriminators, reading constants / type / binding /
-/// profile / cardinality metadata out of the slice subtree.
+/// profile / cardinality metadata out of the slice subtree. `position` is the
+/// index range a `position` discriminator matches ([`position_ranges`]).
+///
+/// A discriminator that needs data the engine cannot see in the resource
+/// yields no match unless `options` allows it ([`super::ConvertOptions`]): a
+/// `resolve()` target needs `resolve_matchers`, a ValueSet expansion needs
+/// `binding_matchers`. The slice then stays dormant instead of failing every
+/// instance on `min`.
 fn build_match(
     node: &super::tree::Node,
     discriminators: &[EdDiscriminator],
@@ -489,9 +504,6 @@ fn build_match(
     let mut parsed: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::with_capacity(discriminators.len());
     for disc in discriminators {
         let segs = parse_disc_path(&disc.path)?;
-        // A `resolve()` the caller did not ask for cannot be judged here.
-        // The whole slice stays dormant (no matcher, no `min`) rather than
-        // failing every instance whose target is out of view.
         if !options.resolve_matchers && segs.iter().any(|s| matches!(s, DSeg::Resolve)) {
             return None;
         }

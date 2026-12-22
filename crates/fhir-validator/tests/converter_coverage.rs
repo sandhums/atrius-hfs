@@ -274,7 +274,11 @@ fn every_sub_object_field_is_consumed_or_documented() {
     let unaccounted: Vec<String> = sweep
         .sub_keys
         .iter()
-        .filter(|((parent, key), _)| !known.contains(&(parent.as_str(), key.as_str())))
+        .filter(|((parent, key), _)| {
+            // `_field` carries the primitive sidecar of `field`; it follows its base.
+            let base = key.strip_prefix('_').unwrap_or(key);
+            !known.contains(&(parent.as_str(), base))
+        })
         .map(|((parent, key), version)| {
             format!("  ElementDefinition.{parent}.{key}  (first seen in {version})")
         })
