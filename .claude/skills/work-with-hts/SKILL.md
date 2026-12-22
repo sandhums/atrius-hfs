@@ -163,6 +163,8 @@ LOINC language translations under `AccessoryFiles/LinguisticVariants/`, such as 
 
 SNOMED CT descriptions in all languages — including per-language Description files from national extensions — are imported as `concept.designation` entries tagged with the RF2 language code. Every language refset marks its preferred synonyms with `preferredForLanguage` designations (a bare language tag plus a dialect tag like `en-US`/`da-DK`/`fr-CA` for published national refsets), and `en-US`→`en-GB` preference picks the display. Select language via the `displayLanguage` parameter or the `Accept-Language` header on `$lookup` / `$expand` / `$validate-code`; matching is BCP-47-aware (`de-DE` finds `de`, `fr` accepts `fr-CA`).
 
+SNOMED CT versions are version URIs, `http://snomed.info/sct/{module}/version/{YYYYMMDD}` (#4049), so editions and releases coexist. The importer detects the edition (`*_INT_*` files are International; otherwise the extension module owning the most active rows), or takes `--edition <module SCTID>`. Resolution lives in `src/snomed_edition.rs`: a version URI matches exactly, an edition URI picks that edition's newest release, and a bare date or no version prefers `HTS_SNOMED_DEFAULT_EDITION` (default `900000000000207008`), which `cs_precedence_order_by` also ranks first. A startup migration relabels bare-date rows from older databases as International releases. See the "Editions and releases" section of `crates/hts/README.md`.
+
 SNOMED **extension** packages (e.g. the NRCeS India Drug Extension `IN1000189`) contain only their own module; their `Is-a` and attribute relationships point at International concepts absent from the package. Never import them standalone — the extension ends up severed from the International hierarchy (no `$subsumes` / `is-a` / ECL reach from International groupers, no ingredient attributes, unversioned `$lookup` misses the codes). Layer them onto the loaded International release instead:
 
 ```bash
@@ -171,7 +173,7 @@ hts import ./SnomedCT_IndiaDrugExtensionRF2_PRODUCTION_IN1000189_20260313T120000
   --format snomed-rf2 --extends 20260501
 ```
 
-`--extends <base-version>` writes the extension's concepts into the base `(url, version)` row, keeps relationships whose destination is in either the package or the base, and rebuilds the base closure + FTS once. It checks the package's module-dependency refset against the base and reports a mismatch plus the count of still-unresolved relationships as non-fatal errors (exit 2); a one-release skew with a handful of dangling destinations is normal. The merged row's title records both parts (`SNOMED CT (20260501 + IN1000189 20260313)`). Clients then use the base version (or none) — pinning the extension's own release date returns `not-found`.
+`--extends <base-version>` writes the extension's concepts into the base edition row. A bare date is that International release; a version URI names the release exactly. The importer keeps relationships whose destination is in either the package or the base, and rebuilds the base closure + FTS once. It checks the package's module-dependency refset against the base and reports a mismatch plus the count of still-unresolved relationships as non-fatal errors (exit 2); a one-release skew with a handful of dangling destinations is normal. The merged row's title records both parts (`SNOMED CT (20260501 + IN1000189 20260313)`). Clients then use the base version (or none) — pinning the extension's own release date returns `not-found`.
 
 ## Format Auto-detection
 

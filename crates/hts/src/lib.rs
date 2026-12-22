@@ -60,6 +60,7 @@ pub mod import;
 pub(crate) mod language;
 pub mod operations;
 pub mod server;
+pub mod snomed_edition;
 pub mod state;
 pub mod string_search;
 pub mod traits;

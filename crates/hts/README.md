@@ -334,6 +334,8 @@ Options:
                                    translation languages (SNOMED RF2, LOINC); English
                                    is always retained [env: HTS_IMPORT_LANGUAGES=]
                                    [default: all languages]
+      --edition <SCTID>            SNOMED CT edition of a single snomed-rf2 archive, as
+                                   the SCTID of its module (detected when omitted)
       --dry-run                    Parse only - no database writes
       --verbose                    Emit per-batch progress to stderr
   -h, --help                       Print help
@@ -447,6 +449,7 @@ Options:
 | `HTS_BOOTSTRAP_DIR` | (none) | Directory of terminology files synchronized into the database on startup. The Docker image sets this to `/app/terminology-data`. |
 | `HTS_BOOTSTRAP_BATCH_SIZE` | 5000 | Concepts per import batch during bootstrap sync. Larger batches amortize per-batch transaction/bookkeeping overhead for big terminologies (SNOMED CT, LOINC) at the cost of peak memory. |
 | `HTS_IMPORT_LANGUAGES` | (all) | Comma-separated BCP-47 tags restricting which translation languages are imported from multilingual distributions (SNOMED RF2 descriptions, LOINC linguistic variants), e.g. `de,fr-FR`. Matching is BCP-47-aware and *best-tier*: a specific `es-ES` imports only `es-ES` (not the siblings `es-AR`/`es-MX`), while a bare `es` imports every `es-*`. English is always retained. Also available as `--languages` on `hts import`. Changing it re-triggers bootstrap imports of affected files. |
+| `HTS_SNOMED_DEFAULT_EDITION` | 900000000000207008 | SNOMED CT edition, as the SCTID of its module, that answers a request for `http://snomed.info/sct` with no version, `version=current` or a bare release date. The default is the International Edition; `11000274103` is the German edition, for example. See [Editions and releases](#editions-and-releases). |
 
 A terminology operation (`$lookup`, `$validate-code`, `$expand`, `$subsumes`,
 `$translate`, `$closure`, `$batch-validate-code`) is refused with `400` when a
@@ -1118,9 +1121,44 @@ curl -X POST http://localhost:9091/CodeSystem/\$lookup \
   -d '{"resourceType":"Parameters","parameter":[{"name":"system","valueUri":"http://snomed.info/sct"},{"name":"code","valueCode":"22298006"}]}'
 ```
 
-Multiple editions of the same code system (e.g. the SNOMED International
-release plus a national edition) coexist as separate versions keyed on
-`(url, version)`; unversioned requests resolve to the highest version.
+#### Editions and releases
+
+Each SNOMED CT import is stored as its own version, named by its SNOMED CT
+version URI `http://snomed.info/sct/{module}/version/{YYYYMMDD}`. The
+International Edition, national editions, and several releases of each are
+kept side by side, even when two editions share a release date. HTS reads the
+edition from the archive. Files named `*_INT_*` are the International Edition
+(`900000000000207008`). For any other archive, the edition is the extension
+module that owns the most active concepts and descriptions. When detection
+gets it wrong, give the module SCTID with `--edition`:
+
+```bash
+hts import ./SnomedCT_GermanyEditionRF2_PRODUCTION_20251115T120000Z.zip \
+  --format snomed-rf2 --edition 11000274103
+```
+
+A requested SNOMED CT version is resolved as follows. This applies to the
+`version` parameter of `$lookup`, `$validate-code` and `$subsumes`, and to
+`compose.include.version` in a ValueSet.
+
+| Requested version | Answered by |
+|---|---|
+| Version URI, e.g. `http://snomed.info/sct/11000274103/version/20251115` | That release only |
+| Edition URI, e.g. `http://snomed.info/sct/11000274103` | The newest stored release of that edition |
+| Bare date, e.g. `20251115` | That release of the default edition. If the default edition has no such release, another edition's release of that date answers; if several editions have one, the log warns and the first one answers |
+| None, or `current` | The newest release of the default edition, even when another edition has a newer release |
+
+The default edition is the International Edition unless
+`HTS_SNOMED_DEFAULT_EDITION` names another module. A version that matches no
+stored release is answered with `not-found`, never with another release.
+
+A database written by an earlier HTS stores each SNOMED CT release under its
+bare date. The first start of this version relabels those releases as
+International Edition releases, and logs a warning that names them. A
+national edition imported before then keeps the wrong label: delete it and
+import its archive again. ConceptMaps built from the association refsets keep
+their old version until SNOMED CT is imported again.
+
 When the requested `displayLanguage` has no designation in that version,
 `$lookup` falls back to the newest *other* stored version that carries the
 language (`$expand` and `$validate-code` match designations across versions
@@ -1143,19 +1181,20 @@ extension code fail because the highest version is the International one.
 Layer the extension **into** the base release it depends on instead:
 
 ```bash
-# 1. International first (stored as version 20260801)
+# 1. International first (stored as the International edition version URI)
 hts import ./SnomedCT_InternationalRF2_PRODUCTION_20260801T120000Z.zip --format snomed-rf2
 # 2. NRCeS India Drug Extension IN1000189, layered onto that release.
-#    Same (url, version) row; the hierarchy is joined.
+#    Same edition row; the hierarchy is joined.
 hts import ./SnomedCT_IndiaDrugExtensionRF2_PRODUCTION_IN1000189_20260831T120000Z.zip \
     --format snomed-rf2 --extends 20260801
 ```
 
 `--extends` is the International version (`20260801`), taken from the
-International filename, not the extension's own date (`20260831`). The
-NRCeS package module id is `IN1000189`.
+International filename, not the extension's own date (`20260831`). A
+version URI such as `http://snomed.info/sct/900000000000207008/version/20260801`
+names the same release. The NRCeS package module id is `IN1000189`.
 
-Extension concepts are written under the base `(url, version)`; a
+Extension concepts are written under the base edition version URI; a
 relationship is kept when its destination exists in either the package or
 the base; the base closure and FTS index are rebuilt once afterwards. The
 stored CodeSystem title records both parts, e.g.

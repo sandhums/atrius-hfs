@@ -1343,7 +1343,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
             .pool
             .get()
             .await
-            .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
         let rows = client
             .query(
                 "SELECT c.code FROM concepts c
@@ -1352,8 +1352,33 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                 &[&url, &version],
             )
             .await
-            .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
         Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
+    }
+
+    async fn code_system_version_has_concepts(
+        &self,
+        _ctx: &TenantContext,
+        url: &str,
+        version: &str,
+    ) -> Result<bool, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        let row = client
+            .query_one(
+                "SELECT EXISTS(
+                     SELECT 1 FROM concepts c
+                     JOIN code_systems s ON c.system_id = s.id
+                     WHERE s.url = $1 AND s.version = $2
+                 )",
+                &[&url, &version],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+        Ok(row.get(0))
     }
 
     /// Delete all HTS normalized rows for the resource identified by `resource_url`.

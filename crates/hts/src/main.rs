@@ -26,11 +26,16 @@ async fn main() -> anyhow::Result<()> {
             helios_observability::uptime::init();
             helios_observability::telemetry::init("hts", &config.log_level);
             helios_observability::metrics::init("hts");
+            // Before the backend is built: the code-system precedence ordering
+            // reads it once, on first use.
+            helios_hts::snomed_edition::set_default_edition(&config.snomed_default_edition)
+                .map_err(anyhow::Error::msg)?;
             info!(
                 port = config.port,
                 host = %config.host,
                 storage_backend = %config.storage_backend,
                 database_url = %redact_database_url(&config.database_url, &config.storage_backend),
+                snomed_default_edition = helios_hts::snomed_edition::default_edition(),
                 // Eagerly resolve the HELIOS_OBS_MODE OnceLock at boot and stamp
                 // it into the startup line. The same-session A/B benchmark (#297)
                 // greps this to assert each arm's server actually resolved to the
@@ -990,6 +995,13 @@ async fn run_import_for_path(
     let languages = LanguageFilter::parse(&args.languages);
 
     if args.path.is_dir() && !rxnorm_dir {
+        if args.edition.is_some() {
+            return Err(HtsError::InvalidRequest(
+                "--edition applies to one SNOMED CT archive, not a directory; \
+                 editions in a directory are detected from each archive"
+                    .into(),
+            ));
+        }
         return import_directory(backend, ctx, args, &languages).await;
     }
 
@@ -1007,6 +1019,12 @@ async fn run_import_for_path(
         })?,
     };
 
+    if args.edition.is_some() && format != ImportFormat::SnomedRf2 {
+        return Err(HtsError::InvalidRequest(format!(
+            "--edition applies only to snomed-rf2 imports, not {format}"
+        )));
+    }
+
     let stats = dispatch_import(
         format,
         backend,
@@ -1016,6 +1034,7 @@ async fn run_import_for_path(
         args.dry_run,
         &languages,
         args.extends.as_deref(),
+        args.edition.as_deref(),
     )
     .await?;
     Ok((stats, format.to_string()))
@@ -1246,8 +1265,9 @@ async fn import_directory_files(
         );
         // Directory iteration never layers: an extension must be pointed at
         // explicitly with `--extends` so the operator names the base version.
+        // Editions in a directory are detected from each archive.
         match dispatch_import(
-            format, backend, ctx, entry, batch_size, dry_run, languages, None,
+            format, backend, ctx, entry, batch_size, dry_run, languages, None, None,
         )
         .await
         {
@@ -1316,6 +1336,7 @@ async fn dispatch_import(
     dry_run: bool,
     languages: &LanguageFilter,
     extends: Option<&str>,
+    snomed_edition: Option<&str>,
 ) -> Result<ImportStats, helios_hts::error::HtsError> {
     use helios_hts::import::{
         dicom::import_dicom,
@@ -1328,7 +1349,7 @@ async fn dispatch_import(
         ndc::import_ndc,
         nucc::import_nucc,
         rxnorm_rrf::import_rxnorm_rrf,
-        snomed_rf2::{SnomedImportOptions, import_snomed_rf2_with},
+        snomed_rf2::{SnomedImportOptions, import_snomed_rf2_with_options},
         tgz::import_tgz,
         ucum::import_ucum,
     };
@@ -1338,9 +1359,12 @@ async fn dispatch_import(
         ImportFormat::SnomedRf2 => {
             let options = SnomedImportOptions {
                 extends: extends.map(str::to_string),
+                edition: snomed_edition.map(str::to_owned),
             };
-            import_snomed_rf2_with(backend, ctx, path, batch_size, dry_run, languages, &options)
-                .await
+            import_snomed_rf2_with_options(
+                backend, ctx, path, batch_size, dry_run, languages, &options,
+            )
+            .await
         }
         ImportFormat::Loinc => {
             import_loinc_csv(backend, ctx, path, batch_size, dry_run, languages).await
