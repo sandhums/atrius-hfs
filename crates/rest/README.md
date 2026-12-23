@@ -1413,6 +1413,12 @@ bundle is `501 not-supported`. This fork also accepts a JSON Patch array and a
 JSON Merge Patch object. The patched resource goes through the same write-path
 validation as a `PUT`.
 
+Every patch, a Bundle entry's or a direct or conditional `PATCH`, is refused with
+`400` when an operation would nest the resource more than 127 levels deep, the
+limit of a JSON request body (#3999), or when the JSON Patch `copy` operations,
+with each `move` to a deeper path, add up to more than the size of the resource or
+1 MiB, whichever is more (#3998).
+
 ### Per-entry outcomes
 
 A failed entry's `response.outcome` carries the **same issue code the equivalent
