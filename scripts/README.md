@@ -88,10 +88,14 @@ only packages named in `HFS_FHIR_PACKAGES`; sushi `dependsOn` entries in that
 
 ```bash
 HFS_FHIR_PACKAGE_CACHE=./data/fhir-packages
-HFS_FHIR_PACKAGES=atrius.fhir.india.r4@0.1.0
+HFS_FHIR_PACKAGES=atrius.fhir.india.r4@0.1.0,hl7.fhir.uv.extensions.r4@5.3.0
 HFS_VALIDATION_MODE=enforce
 HFS_TERMINOLOGY_SERVER=http://127.0.0.1:9091
 ```
+
+Seed `hl7.fhir.uv.extensions.r4@5.3.0` into the cache before listing it.
+Atrius Not Done writes `event-recorded`; that StructureDefinition is not in
+the embedded R4 core pack.
 
 Paths in `deploy/env/hfs-clinical.env` are relative to the repo root
 (`./scripts/run-hfs.sh` cds there). Override the cache root with

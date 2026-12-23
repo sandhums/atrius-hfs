@@ -106,10 +106,35 @@ echo "==> Asserting package materialization warnings.is_empty()"
 ATRIUS_IG_PACKAGE="${DEST}" cargo test -p helios-fhir-validator \
   materialize_seeded_atrius_ig_has_no_warnings -- --exact --nocapture
 
+EXT_NAME="hl7.fhir.uv.extensions.r4"
+EXT_VERSION="5.3.0"
+EXT_REF="${EXT_NAME}@${EXT_VERSION}"
+EXT_SRC="${FHIR_HOME:-${HOME}/.fhir}/packages/${EXT_NAME}#${EXT_VERSION}/package"
+EXT_DEST="${CACHE_ROOT}/${EXT_NAME}/${EXT_VERSION}"
+if [[ ! -f "${EXT_SRC}/StructureDefinition-event-recorded.json" ]]; then
+  echo "Extensions pack missing at ${EXT_SRC}" >&2
+  echo "Install ${EXT_REF} into the FHIR package cache, then re-run." >&2
+  exit 1
+fi
+echo "==> Seeding FHIR package cache: ${EXT_DEST}"
+mkdir -p "${CACHE_ROOT}/${EXT_NAME}"
+rm -rf "${EXT_DEST}"
+mkdir -p "${EXT_DEST}"
+if command -v rsync >/dev/null 2>&1; then
+  rsync -a --delete "${EXT_SRC}/" "${EXT_DEST}/"
+else
+  cp -a "${EXT_SRC}/." "${EXT_DEST}/"
+fi
+if [[ ! -f "${EXT_DEST}/StructureDefinition-event-recorded.json" ]]; then
+  echo "seeded ${EXT_REF} is missing StructureDefinition-event-recorded.json" >&2
+  exit 1
+fi
+echo "OK: seeded ${EXT_REF} → ${EXT_DEST}"
+
 echo
 echo "Done. Start clinical HFS with:"
 echo "  HFS_FHIR_PACKAGE_CACHE=${CACHE_ROOT}"
-echo "  HFS_FHIR_PACKAGES=${PKG_REF}"
+echo "  HFS_FHIR_PACKAGES=${PKG_REF},${EXT_REF}"
 echo "  HFS_VALIDATION_MODE=enforce"
 echo "  HFS_TERMINOLOGY_SERVER=http://127.0.0.1:9091"
 echo "See: crates/fhir-validator/docs/packages.md and docs/validation-cutover.md"

@@ -73,7 +73,7 @@ Cassandra and Neo4j cargo features (`cdrs-tokio` / `neo4rs`) were never implemen
 
    ```bash
    HFS_FHIR_PACKAGE_CACHE=/path/to/atrius-hfs/data/fhir-packages
-   HFS_FHIR_PACKAGES=atrius.fhir.india.r4@0.1.0   # from the IG package.json
+   HFS_FHIR_PACKAGES=atrius.fhir.india.r4@0.1.0,hl7.fhir.uv.extensions.r4@5.3.0
    HFS_VALIDATION_MODE=enforce
    ```
 
