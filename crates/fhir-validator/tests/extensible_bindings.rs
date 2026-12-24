@@ -38,6 +38,8 @@ fn validator() -> Validator {
     registry.insert_named(
         "Patient",
         serde_json::from_value::<FhirSchema>(json!({
+            "kind": "resource",
+            "type": "Patient",
             "elements": {
                 "resourceType": { "type": "string" },
                 "maritalStatus": {

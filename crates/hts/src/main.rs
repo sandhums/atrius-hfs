@@ -1040,7 +1040,7 @@ async fn run_import(args: ImportArgs) -> anyhow::Result<i32> {
             // Runs on a blocking thread (heavy synchronous SQLite work).
             if !args.dry_run {
                 info!(
-                    "Building concept closures + FTS index (this may take ~40–60 s for SNOMED CT)…"
+                    "Building concept closures + FTS index (this may take 1–2 minutes for SNOMED CT)…"
                 );
                 tokio::task::spawn_blocking(move || backend.finalize_after_bootstrap())
                     .await
@@ -1098,6 +1098,11 @@ async fn run_import_for_path(
     let languages = LanguageFilter::parse(&args.languages);
 
     if args.path.is_dir() && !rxnorm_dir {
+        if args.base.is_some() {
+            return Err(HtsError::InvalidRequest(
+                "--base applies to a single snomed-rf2 archive, not to a directory".into(),
+            ));
+        }
         let editions = ArchiveEditions::parse(args.edition.as_deref().unwrap_or_default())
             .map_err(|e| {
                 HtsError::InvalidRequest(format!("--edition for a directory of archives: {e}"))
@@ -1132,6 +1137,11 @@ async fn run_import_for_path(
             "--edition applies only to snomed-rf2 imports, not {format}"
         )));
     }
+    if args.base.is_some() && format != ImportFormat::SnomedRf2 {
+        return Err(HtsError::InvalidRequest(format!(
+            "--base applies only to snomed-rf2 imports, not {format}"
+        )));
+    }
 
     let stats = dispatch_import(
         format,
@@ -1143,6 +1153,7 @@ async fn run_import_for_path(
         &languages,
         args.extends.as_deref(),
         args.edition.as_deref(),
+        args.base.as_deref(),
     )
     .await?;
     Ok((stats, format.to_string()))
@@ -1422,7 +1433,7 @@ async fn import_directory_files(
         // explicitly with `--extends` so the operator names the base version.
         // Editions in a directory are detected from each archive.
         match dispatch_import(
-            format, backend, ctx, entry, batch_size, dry_run, languages, None, edition,
+            format, backend, ctx, entry, batch_size, dry_run, languages, None, edition, None,
         )
         .await
         {
@@ -1493,6 +1504,7 @@ async fn dispatch_import(
     languages: &LanguageFilter,
     extends: Option<&str>,
     snomed_edition: Option<&str>,
+    snomed_base: Option<&std::path::Path>,
 ) -> Result<ImportStats, helios_hts::error::HtsError> {
     use helios_hts::import::{
         dicom::import_dicom,
@@ -1516,6 +1528,7 @@ async fn dispatch_import(
             let options = SnomedImportOptions {
                 extends: extends.map(str::to_string),
                 edition: snomed_edition.map(str::to_owned),
+                base: snomed_base.map(std::path::Path::to_path_buf),
             };
             import_snomed_rf2_with_options(
                 backend, ctx, path, batch_size, dry_run, languages, &options,

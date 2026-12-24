@@ -22,6 +22,8 @@ fn registry(refers: &[&str], known: &[&str]) -> SchemaRegistry {
     registry.insert_named(
         "Resource",
         schema(json!({
+            "kind": "resource",
+            "type": "Resource",
             "elements": {
                 "resourceType": { "type": "string" },
                 "subject": { "type": "Reference", "refers": refers }

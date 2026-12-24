@@ -1352,6 +1352,8 @@ mod slice_match_tests {
 
         let primitive = json!({ "kind": "primitive-type" });
         let schema: FhirSchema = serde_json::from_value(json!({
+            "kind": "resource",
+            "type": "Obs",
             "elements": {
                 "resourceType": { "type": "string" },
                 "category": {
@@ -1435,6 +1437,8 @@ mod slice_match_tests {
 
         let primitive = json!({ "kind": "primitive-type" });
         let schema: FhirSchema = serde_json::from_value(json!({
+            "kind": "resource",
+            "type": "Obs",
             "elements": {
                 "resourceType": { "type": "string" },
                 "category": {
@@ -1603,6 +1607,8 @@ mod slice_match_tests {
 
         let primitive = json!({ "kind": "primitive-type" });
         let schema: FhirSchema = serde_json::from_value(json!({
+            "kind": "resource",
+            "type": "Obs",
             "elements": {
                 "resourceType": { "type": "string" },
                 "category": {
@@ -1671,6 +1677,8 @@ mod slice_match_tests {
 
         let primitive = json!({ "kind": "primitive-type" });
         let schema: FhirSchema = serde_json::from_value(json!({
+            "kind": "resource",
+            "type": "Obs",
             "elements": {
                 "resourceType": { "type": "string" },
                 "focus": {

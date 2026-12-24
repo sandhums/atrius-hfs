@@ -7,7 +7,11 @@ use helios_persistence::tenant::TenantContext;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::backends::expansion_budget::{
+    ExpansionBudget, RefExpansion, RefMemo, contained_value_sets,
+};
 use crate::backends::hierarchy::ConceptKey;
+use crate::ecl;
 use crate::error::HtsError;
 use crate::traits::ValueSetOperations;
 use crate::types::{
@@ -2161,28 +2165,43 @@ async fn compute_expansion_with_contained(
     default_value_set_versions: &HashMap<String, String>,
     contained: &[serde_json::Value],
 ) -> Result<Vec<ExpansionContains>, HtsError> {
-    let mut visited: HashSet<String> = HashSet::new();
+    // Index the ValueSets that have a compose; the first of an id wins.
+    let mut contained_by_id = HashMap::new();
+    for (id, value_set) in contained_value_sets(contained) {
+        if value_set.get("compose").is_some() {
+            contained_by_id.entry(id).or_insert(value_set);
+        }
+    }
     compute_expansion_inner(
         client,
         compose_json,
         force_system_versions,
         system_version_defaults,
         default_value_set_versions,
-        contained,
+        &contained_by_id,
         0,
-        &mut visited,
+        &mut ExpansionWalk::default(),
     )
     .await
 }
 
-/// Recursive worker for `compute_expansion`. `depth` and `visited` thread
+/// State of one walk down the `valueSet[]` references of a compose.
+#[derive(Default)]
+struct ExpansionWalk {
+    /// References being expanded, for cycle detection.
+    visited: HashSet<String>,
+    /// Work done for the whole request.
+    budget: ExpansionBudget,
+}
+
+/// Recursive worker for `compute_expansion`. `depth` and `walk` thread
 /// through `compose.include[].valueSet[]` references (Cluster C). The
 /// reference handling intersects every referenced VS expansion (mirroring
 /// FHIR R5 §4.9.5) with any local system/concept/filter base set on the
 /// same include. Cycle detection raises `HtsError::VsInvalid`; depth >= 4
 /// emits a warning and skips the nested ref. Mirrors
 /// `sqlite/value_set.rs:expand_includes_per_clause` (3220-3354) +
-/// `expand_vs_reference` (2944-3058).
+/// `resolve_vs_reference` (2944-3058).
 #[allow(clippy::too_many_arguments)]
 fn compute_expansion_inner<'a>(
     client: &'a tokio_postgres::Client,
@@ -2190,9 +2209,9 @@ fn compute_expansion_inner<'a>(
     force_system_versions: &'a HashMap<String, String>,
     system_version_defaults: &'a HashMap<String, String>,
     default_value_set_versions: &'a HashMap<String, String>,
-    contained: &'a [serde_json::Value],
+    contained: &'a HashMap<&'a str, &'a serde_json::Value>,
     depth: u8,
-    visited: &'a mut HashSet<String>,
+    walk: &'a mut ExpansionWalk,
 ) -> futures::future::BoxFuture<'a, Result<Vec<ExpansionContains>, HtsError>> {
     Box::pin(compute_expansion_inner_body(
         client,
@@ -2202,7 +2221,7 @@ fn compute_expansion_inner<'a>(
         default_value_set_versions,
         contained,
         depth,
-        visited,
+        walk,
     ))
 }
 
@@ -2213,20 +2232,23 @@ async fn compute_expansion_inner_body(
     force_system_versions: &HashMap<String, String>,
     system_version_defaults: &HashMap<String, String>,
     default_value_set_versions: &HashMap<String, String>,
-    contained: &[serde_json::Value],
+    contained: &HashMap<&str, &serde_json::Value>,
     depth: u8,
-    visited: &mut HashSet<String>,
+    walk: &mut ExpansionWalk,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let Some(raw) = compose_json else {
         return Ok(vec![]);
     };
 
+    walk.budget.charge_bytes(raw.len())?;
     let compose: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| HtsError::Internal(format!("Failed to parse compose_json: {e}")))?;
+    ecl::check_compose_focus_budget(&compose)?;
 
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
     let mut included: Vec<ExpansionContains> = Vec::new();
+    let mut memo = RefMemo::new(includes);
 
     for inc in includes {
         let vs_refs_present = inc["valueSet"].as_array().is_some_and(|a| !a.is_empty());
@@ -2256,24 +2278,21 @@ async fn compute_expansion_inner_body(
             let mut first_ref_order: Vec<(String, String)> = Vec::new();
             let mut first_ref_seen: HashSet<(String, String)> = HashSet::new();
 
-            for (idx, vs_ref) in vs_refs.iter().enumerate() {
-                let ref_url = match vs_ref.as_str() {
-                    Some(u) => u,
-                    None => continue,
-                };
-                let codes = pg_expand_vs_reference(
-                    client,
-                    ref_url,
-                    depth,
-                    visited,
-                    force_system_versions,
-                    system_version_defaults,
-                    default_value_set_versions,
-                    contained,
-                )
-                .await?;
+            let expansions = pg_expand_clause_refs(
+                client,
+                inc,
+                depth,
+                walk,
+                force_system_versions,
+                system_version_defaults,
+                default_value_set_versions,
+                contained,
+                &mut memo,
+            )
+            .await?;
+            for (idx, expansion) in expansions.iter().enumerate() {
                 let mut set: HashSet<(String, String)> = HashSet::new();
-                for c in codes {
+                for c in &expansion.codes {
                     let key = (c.system.clone(), c.code.clone());
                     display_index
                         .entry(key.clone())
@@ -2281,7 +2300,7 @@ async fn compute_expansion_inner_body(
                     version_index
                         .entry(key.clone())
                         .or_insert_with(|| c.version.clone());
-                    if idx == 0 && first_ref_seen.insert(key.clone()) {
+                    if idx == 0 && vs_refs[0].is_string() && first_ref_seen.insert(key.clone()) {
                         first_ref_order.push(key.clone());
                     }
                     set.insert(key);
@@ -2314,7 +2333,7 @@ async fn compute_expansion_inner_body(
                     default_value_set_versions,
                     contained,
                     depth + 1,
-                    visited,
+                    walk,
                 )
                 .await?;
                 let mut bs: HashSet<(String, String)> = HashSet::new();
@@ -2460,6 +2479,7 @@ async fn compute_expansion_inner_body(
             if let Some(mut filtered) =
                 apply_compose_filters_pg(client, system_url, &system_id, inc).await?
             {
+                walk.budget.charge_codes(filtered.len())?;
                 for item in &mut filtered {
                     item.version = cs_version.clone();
                 }
@@ -2597,6 +2617,8 @@ async fn compute_expansion_inner_body(
                     .collect()
             };
 
+        walk.budget.charge_codes(candidates.len())?;
+
         // Phase B: narrow by `compose.include[].filter[]` (ANDed). Filters
         // operate on the underlying CodeSystem; we intersect each filter's
         // matching code set against `candidates`.
@@ -2660,6 +2682,7 @@ async fn compute_expansion_inner_body(
     let mut denied: HashSet<(String, String)> = HashSet::new();
     let mut denied_versioned: HashSet<(String, String, String)> = HashSet::new();
     let mut denied_whole_system_versioned: HashSet<(String, String, String)> = HashSet::new();
+    let mut memo = RefMemo::new(excludes);
 
     for exc in excludes {
         let exc_vs_refs_present = exc["valueSet"].as_array().is_some_and(|a| !a.is_empty());
@@ -2677,25 +2700,22 @@ async fn compute_expansion_inner_body(
                 continue;
             }
             let mut ref_sets: Vec<HashSet<(String, String)>> = Vec::new();
-            for vs_ref in exc["valueSet"].as_array().unwrap() {
-                let ref_url = match vs_ref.as_str() {
-                    Some(u) => u,
-                    None => continue,
-                };
-                let resolved = pg_expand_vs_reference(
-                    client,
-                    ref_url,
-                    depth,
-                    visited,
-                    force_system_versions,
-                    system_version_defaults,
-                    default_value_set_versions,
-                    contained,
-                )
-                .await?;
+            let expansions = pg_expand_clause_refs(
+                client,
+                exc,
+                depth,
+                walk,
+                force_system_versions,
+                system_version_defaults,
+                default_value_set_versions,
+                contained,
+                &mut memo,
+            )
+            .await?;
+            for resolved in &expansions {
                 let mut set = HashSet::new();
-                for c in resolved {
-                    set.insert((c.system, c.code));
+                for c in &resolved.codes {
+                    set.insert((c.system.clone(), c.code.clone()));
                 }
                 ref_sets.push(set);
             }
@@ -2726,7 +2746,7 @@ async fn compute_expansion_inner_body(
                     default_value_set_versions,
                     contained,
                     depth + 1,
-                    visited,
+                    walk,
                 )
                 .await?;
                 let local_set: HashSet<(String, String)> =
@@ -2806,6 +2826,7 @@ async fn compute_expansion_inner_body(
                         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
                     rows.into_iter().map(|r| r.get::<_, String>(0)).collect()
                 };
+                walk.budget.charge_codes(codes_to_deny.len())?;
                 for code in codes_to_deny {
                     match (&exc_version_pin, versions_match_false) {
                         (Some(v), true) => {
@@ -2853,6 +2874,41 @@ async fn compute_expansion_inner_body(
     Ok(included)
 }
 
+/// Expand the `valueSet[]` references of one include or exclude clause, reusing
+/// what `memo` holds. Each different reference gives one expansion, in order.
+#[allow(clippy::too_many_arguments)]
+async fn pg_expand_clause_refs<'r>(
+    client: &tokio_postgres::Client,
+    clause: &'r serde_json::Value,
+    depth: u8,
+    walk: &mut ExpansionWalk,
+    force_system_versions: &HashMap<String, String>,
+    system_version_defaults: &HashMap<String, String>,
+    default_value_set_versions: &HashMap<String, String>,
+    contained: &HashMap<&str, &serde_json::Value>,
+    memo: &mut RefMemo<'r>,
+) -> Result<Vec<Arc<RefExpansion>>, HtsError> {
+    for ref_url in memo.missing(clause) {
+        tokio::task::yield_now().await;
+        walk.budget.charge_reference()?;
+        let codes = pg_resolve_vs_reference(
+            client,
+            ref_url,
+            depth,
+            walk,
+            force_system_versions,
+            system_version_defaults,
+            default_value_set_versions,
+            contained,
+        )
+        .await?;
+        // This backend only logs the warnings of an expansion.
+        let warnings = Vec::new();
+        memo.store(ref_url, RefExpansion { codes, warnings });
+    }
+    memo.use_clause(clause, &mut walk.budget, &mut Vec::new())
+}
+
 /// Resolve a `compose.include[].valueSet[]` reference to its expansion.
 ///
 /// - Bubbles `HtsError::VsInvalid` when the URL is already in `visited` —
@@ -2868,36 +2924,31 @@ async fn compute_expansion_inner_body(
 ///   expanded recursively — same code path as a stored VS reference but
 ///   without a DB lookup.
 #[allow(clippy::too_many_arguments)]
-async fn pg_expand_vs_reference(
+async fn pg_resolve_vs_reference(
     client: &tokio_postgres::Client,
     ref_url: &str,
     depth: u8,
-    visited: &mut HashSet<String>,
+    walk: &mut ExpansionWalk,
     force_system_versions: &HashMap<String, String>,
     system_version_defaults: &HashMap<String, String>,
     default_value_set_versions: &HashMap<String, String>,
-    contained: &[serde_json::Value],
+    contained: &HashMap<&str, &serde_json::Value>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
-    if visited.contains(ref_url) {
+    if walk.visited.contains(ref_url) {
         return Err(HtsError::VsInvalid(format!(
             "Cyclic reference detected when excluding {ref_url} via [{ref_url}]"
         )));
     }
-    visited.insert(ref_url.to_owned());
+    walk.visited.insert(ref_url.to_owned());
 
     if let Some(id) = ref_url.strip_prefix('#') {
         // Look up the matching contained ValueSet and recurse into its
         // compose. Mirrors sqlite/value_set.rs:lookup_compose +
-        // expand_vs_reference.
-        let compose_str = contained.iter().find_map(|r| {
-            if r.get("id").and_then(|v| v.as_str()) == Some(id)
-                && r.get("resourceType").and_then(|v| v.as_str()) == Some("ValueSet")
-            {
-                r.get("compose").map(|c| c.to_string())
-            } else {
-                None
-            }
-        });
+        // resolve_vs_reference.
+        let compose_str = contained
+            .get(id)
+            .and_then(|r| r.get("compose"))
+            .map(|c| c.to_string());
         let result = if let Some(compose) = compose_str {
             compute_expansion_inner(
                 client,
@@ -2907,7 +2958,7 @@ async fn pg_expand_vs_reference(
                 default_value_set_versions,
                 contained,
                 depth + 1,
-                visited,
+                walk,
             )
             .await
         } else {
@@ -2917,7 +2968,7 @@ async fn pg_expand_vs_reference(
             );
             Ok(vec![])
         };
-        visited.remove(ref_url);
+        walk.visited.remove(ref_url);
         return result;
     }
 
@@ -2946,7 +2997,7 @@ async fn pg_expand_vs_reference(
                     default_value_set_versions,
                     contained,
                     depth + 1,
-                    visited,
+                    walk,
                 )
                 .await
             }
@@ -2968,7 +3019,7 @@ async fn pg_expand_vs_reference(
             }
         };
 
-    visited.remove(ref_url);
+    walk.visited.remove(ref_url);
     result
 }
 
