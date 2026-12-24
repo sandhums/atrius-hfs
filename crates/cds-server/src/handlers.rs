@@ -5,11 +5,10 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use helios_cds_hooks::{
-    CdsHooksError, CdsRequest, CdsResponse, DiscoveryResponse, FeedbackRequest,
-};
+use helios_cds_hooks::{CdsHooksError, CdsRequest, CdsResponse, DiscoveryResponse};
 
 use crate::AppState;
+use crate::feedback_store::AtriusFeedbackRequest;
 
 pub async fn health() -> &'static str {
     "ok"
@@ -73,7 +72,7 @@ pub async fn invoke_service(
 pub async fn feedback(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<FeedbackRequest>,
+    Json(body): Json<AtriusFeedbackRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let Some(svc) = state.registry.by_id(&id) else {
         return Err((

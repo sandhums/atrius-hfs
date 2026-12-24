@@ -109,9 +109,7 @@ async fn main() -> anyhow::Result<()> {
 
     let feedback_store = args.feedback_store(write_auth.clone())?;
     if feedback_store.is_none() {
-        tracing::info!(
-            "CDS_FEEDBACK_FHIR_BASE_URL not set; card feedback will be acknowledged but not persisted"
-        );
+        tracing::info!("CDS_FEEDBACK_FHIR_BASE_URL not set; card feedback will return 502");
     }
 
     let subscription_notify = args.subscription_notify_config(write_auth.clone())?;

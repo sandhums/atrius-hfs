@@ -31,12 +31,12 @@ use crate::clinical_reasoning::{
     FhirServiceEndpoints,
 };
 use async_trait::async_trait;
-use helios_cds_hooks::{CdsHooksError, CdsRequest, CdsResponse, CdsService, FeedbackRequest};
+use helios_cds_hooks::{CdsHooksError, CdsRequest, CdsResponse, CdsService};
 
 use crate::apply_context::{apply_hook_context, apply_hook_context_to_builder};
 use crate::config::EvalTargets;
 use crate::cr_error::map_clinical_reasoning_err;
-use crate::feedback_store::FeedbackStore;
+use crate::feedback_store::{AtriusFeedbackRequest, FeedbackStore};
 use crate::fhir_authorization::{FhirAccessPolicy, resolve_clinical_fhir_access};
 use crate::hook_context::parse_invoke_hook_context;
 use crate::invoke_metrics::log_invoke_completed;
@@ -107,8 +107,10 @@ impl SidecarEvalService {
 pub trait CdsInvocation: Send + Sync {
     fn definition(&self) -> CdsService;
     async fn invoke(&self, request: &CdsRequest) -> Result<CdsResponse, CdsHooksError>;
-    async fn feedback(&self, _feedback: &FeedbackRequest) -> Result<(), CdsHooksError> {
-        Ok(())
+    async fn feedback(&self, _feedback: &AtriusFeedbackRequest) -> Result<(), CdsHooksError> {
+        Err(CdsHooksError::BadGateway(
+            "CDS_FEEDBACK_FHIR_BASE_URL is not set".into(),
+        ))
     }
 }
 
@@ -122,23 +124,19 @@ impl CdsInvocation for SidecarEvalService {
         self.invoke_clinical(request).await
     }
 
-    async fn feedback(&self, feedback: &FeedbackRequest) -> Result<(), CdsHooksError> {
-        if let Some(ref store) = self.feedback_store {
-            store
-                .record(
-                    &self.definition.id,
-                    self.plan_definition_url.as_deref(),
-                    feedback,
-                )
-                .await;
-        } else {
-            debug!(
-                service_id = %self.definition.id,
-                entries = feedback.feedback.len(),
-                "cds feedback received (persistence disabled — set CDS_FEEDBACK_FHIR_BASE_URL)"
-            );
-        }
-        Ok(())
+    async fn feedback(&self, feedback: &AtriusFeedbackRequest) -> Result<(), CdsHooksError> {
+        let Some(ref store) = self.feedback_store else {
+            return Err(CdsHooksError::BadGateway(
+                "CDS_FEEDBACK_FHIR_BASE_URL is not set".into(),
+            ));
+        };
+        store
+            .record(
+                &self.definition.id,
+                self.plan_definition_url.as_deref(),
+                feedback,
+            )
+            .await
     }
 }
 

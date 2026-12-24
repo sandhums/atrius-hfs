@@ -289,11 +289,7 @@ fn card_from_group(
         .filter(|d| Some(*d) != meta.title.or(Some(&summary)))
         .map(str::to_string);
 
-    let override_reasons = if indicator == Indicator::Info {
-        None
-    } else {
-        Some(default_override_reasons())
-    };
+    let override_reasons = Some(default_override_reasons());
 
     Card {
         uuid: meta.id.map(str::to_string),
@@ -392,7 +388,7 @@ fn fallback_card(request_group: &Value, service_title: &str, base: Indicator) ->
         source: source(),
         suggestions: None,
         selection_behavior: None,
-        override_reasons: None,
+        override_reasons: Some(default_override_reasons()),
         links: None,
         extension: None,
     }
@@ -730,5 +726,44 @@ mod tests {
         });
         let cards = cards_from_request_group("svc", "Fallback", &rg);
         assert!(cards[0].suggestions.is_none());
+    }
+
+    #[test]
+    fn info_cards_include_the_four_override_reasons() {
+        let rg = json!({
+            "resourceType": "RequestGroup",
+            "id": "rg-info",
+            "status": "active",
+            "contained": [{
+                "resourceType": "Task",
+                "id": "t1",
+                "status": "draft"
+            }],
+            "action": [{
+                "id": "info-branch",
+                "title": "Informational",
+                "action": [{
+                    "id": "leaf",
+                    "title": "Note",
+                    "resource": { "reference": "#t1" }
+                }]
+            }]
+        });
+        let cards = cards_from_request_group("svc", "Fallback", &rg);
+        assert_eq!(cards[0].indicator, Indicator::Info);
+        let reasons = cards[0]
+            .override_reasons
+            .as_ref()
+            .expect("override reasons");
+        let codes: Vec<&str> = reasons.iter().map(|c| c.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            [
+                "patient-preference",
+                "clinical-judgment",
+                "will-address-later",
+                "inaccurate-data"
+            ]
+        );
     }
 }

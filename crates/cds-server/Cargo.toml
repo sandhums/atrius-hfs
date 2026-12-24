@@ -39,6 +39,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "signal"
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
+uuid = { version = "1", features = ["v5"] }
 
 [[example]]
 name = "live_sidecar_roundtrip"
@@ -46,6 +47,7 @@ name = "live_sidecar_roundtrip"
 [dev-dependencies]
 wiremock = "0.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

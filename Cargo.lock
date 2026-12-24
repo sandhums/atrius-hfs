@@ -1677,6 +1677,8 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
+ "uuid",
  "wiremock",
 ]
 
@@ -8794,6 +8796,7 @@ dependencies = [
  "js-sys",
  "rand 0.10.3",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

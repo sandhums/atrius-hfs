@@ -8,13 +8,25 @@ pub const ATRIUS_IN_GROUP_PROFILE: &str =
     "https://atrius.in/fhir/StructureDefinition/atrius-in-group";
 pub const ATRIUS_IN_FLAG_PROFILE: &str =
     "https://atrius.in/fhir/StructureDefinition/atrius-in-flag";
-pub const CDS_FEEDBACK_EXTENSION: &str =
-    "https://atrius.in/fhir/StructureDefinition/atrius-in-cds-feedback";
+pub const ATRIUS_IN_GUIDANCERESPONSE_PROFILE: &str =
+    "https://atrius.in/fhir/StructureDefinition/atrius-in-guidanceresponse";
+pub const CDS_FEEDBACK_OUTCOME_EXTENSION: &str =
+    "https://atrius.in/fhir/StructureDefinition/atrius-in-cds-feedback-outcome";
+pub const CDS_ACCEPTED_SUGGESTION_EXTENSION: &str =
+    "https://atrius.in/fhir/StructureDefinition/atrius-in-cds-accepted-suggestion";
+pub const CDS_FEEDBACK_CLINICIAN_EXTENSION: &str =
+    "https://atrius.in/fhir/StructureDefinition/atrius-in-cds-feedback-clinician";
+pub const CDS_FEEDBACK_OUTCOME_SYSTEM: &str =
+    "https://atrius.in/fhir/CodeSystem/atrius-in-cds-feedback-outcome";
+pub const CDS_FEEDBACK_OUTCOME_VALUE_SET: &str =
+    "https://atrius.in/fhir/ValueSet/atrius-in-cds-feedback-outcome";
 pub const CDS_SUBSCRIPTION_SOURCE_EXTENSION: &str =
     "https://atrius.in/fhir/StructureDefinition/atrius-in-cds-subscription-source";
 pub const CDS_FLAG_SYSTEM: &str = "https://atrius.in/fhir/CodeSystem/atrius-in-cds-flag";
 pub const CDS_OVERRIDE_REASON_SYSTEM: &str =
     "https://atrius.in/fhir/CodeSystem/atrius-in-cds-override-reason";
+pub const CDS_OVERRIDE_REASON_VALUE_SET: &str =
+    "https://atrius.in/fhir/ValueSet/atrius-in-cds-override-reason";
 pub const CDS_HOOKS_CARD_IDENTIFIER_SYSTEM: &str =
     "https://atrius.in/fhir/identifier/cds-hooks-card";
 pub const CQL_COHORT_IDENTIFIER_SYSTEM: &str = "https://atrius.in/fhir/identifier/cql-cohort";
@@ -28,10 +40,16 @@ pub const APPLY_TIMING_EXTENSION_KEY: &str =
 pub const IG_CANONICALS: &[&str] = &[
     ATRIUS_IN_GROUP_PROFILE,
     ATRIUS_IN_FLAG_PROFILE,
-    CDS_FEEDBACK_EXTENSION,
+    ATRIUS_IN_GUIDANCERESPONSE_PROFILE,
+    CDS_FEEDBACK_OUTCOME_EXTENSION,
+    CDS_ACCEPTED_SUGGESTION_EXTENSION,
+    CDS_FEEDBACK_CLINICIAN_EXTENSION,
+    CDS_FEEDBACK_OUTCOME_SYSTEM,
+    CDS_FEEDBACK_OUTCOME_VALUE_SET,
     CDS_SUBSCRIPTION_SOURCE_EXTENSION,
     CDS_FLAG_SYSTEM,
     CDS_OVERRIDE_REASON_SYSTEM,
+    CDS_OVERRIDE_REASON_VALUE_SET,
     CDS_HOOKS_CARD_IDENTIFIER_SYSTEM,
     CQL_COHORT_IDENTIFIER_SYSTEM,
 ];

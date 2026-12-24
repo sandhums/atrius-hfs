@@ -78,7 +78,7 @@ pub enum CdsHooksError {
 
     /// The request context could not be deserialized into the expected hook context type.
     #[error("invalid context: {0}")]
-    InvalidContext(#[from] serde_json::Error),
+    InvalidContext(String),
 
     /// Upstream clinical engine or dependency returned an error (HTTP 502 Bad Gateway).
     #[error("bad gateway: {0}")]
@@ -87,6 +87,12 @@ pub enum CdsHooksError {
     /// An internal error occurred while processing the request.
     #[error("internal error: {0}")]
     InternalError(String),
+}
+
+impl From<serde_json::Error> for CdsHooksError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::InvalidContext(err.to_string())
+    }
 }
 
 impl CdsHooksError {
