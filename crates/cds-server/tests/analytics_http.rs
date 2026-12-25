@@ -3,15 +3,15 @@
 use std::sync::{Arc, Once};
 
 use axum::{
+    Router,
     body::Body,
     http::{Request, StatusCode},
+    routing::post,
 };
 use cds_server::{
-    AppState, analytics, build_router,
+    analytics,
     clinical_reasoning::{ClinicalReasoningClient, ClinicalReasoningConfig, FhirServiceEndpoints},
-    fhir_write_auth::NoFhirWriteAuth,
-    kr_manifest::demo_manifest,
-    services::{CdsEvalBackend, registry_from_manifest},
+    fhir_write_auth::FixedBearerAuth,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -25,20 +25,16 @@ fn ensure_test_metrics() {
     });
 }
 
-fn analytics_router(engine: analytics::AnalyticsEngine) -> axum::Router {
+fn analytics_router(state: analytics::AnalyticsState) -> Router {
     ensure_test_metrics();
-    build_router(
-        AppState {
-            registry: registry_from_manifest(&demo_manifest(), CdsEvalBackend::Demo, None),
-            kr_readiness: None,
-            subscription_notify: None,
-            analytics: analytics::AnalyticsState {
-                catalog: Arc::new(analytics::catalog::ViewCatalog::embedded()),
-                engine: Some(Arc::new(engine)),
-            },
-        },
-        false,
-    )
+    Router::new()
+        .route(
+            "/v1/measure/evaluate",
+            post(analytics::handlers::evaluate_measure),
+        )
+        .route("/v1/cohorts", post(analytics::handlers::materialize_cohort))
+        .route("/v1/nl-views", post(analytics::handlers::nl_views))
+        .with_state(state)
 }
 
 async fn engine(sidecar: &MockServer, hfs: &MockServer) -> analytics::AnalyticsEngine {
@@ -49,8 +45,7 @@ async fn engine(sidecar: &MockServer, hfs: &MockServer) -> analytics::AnalyticsE
     let persist = analytics::persist::FhirPersister::new(
         reqwest::Client::new(),
         hfs.uri(),
-        Arc::new(NoFhirWriteAuth),
-        None,
+        Arc::new(FixedBearerAuth::new("analytics-token")),
     );
     analytics::AnalyticsEngine {
         client: Arc::new(client),
@@ -72,16 +67,7 @@ async fn json_body(res: axum::response::Response) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn nl_views_suggests_hba1c_sqlquery_without_sidecar() {
-    ensure_test_metrics();
-    let app = build_router(
-        AppState {
-            registry: registry_from_manifest(&demo_manifest(), CdsEvalBackend::Demo, None),
-            kr_readiness: None,
-            subscription_notify: None,
-            analytics: analytics::AnalyticsState::default(),
-        },
-        false,
-    );
+    let app = analytics_router(analytics::AnalyticsState::default());
     let res = app
         .oneshot(
             Request::builder()
@@ -107,16 +93,7 @@ async fn nl_views_suggests_hba1c_sqlquery_without_sidecar() {
 
 #[tokio::test]
 async fn measure_evaluate_demo_mode_is_unavailable() {
-    ensure_test_metrics();
-    let app = build_router(
-        AppState {
-            registry: registry_from_manifest(&demo_manifest(), CdsEvalBackend::Demo, None),
-            kr_readiness: None,
-            subscription_notify: None,
-            analytics: analytics::AnalyticsState::default(),
-        },
-        false,
-    );
+    let app = analytics_router(analytics::AnalyticsState::default());
     let res = app
         .oneshot(
             Request::builder()
@@ -170,7 +147,10 @@ async fn measure_evaluate_persists_measure_report() {
         .mount(&hfs)
         .await;
 
-    let app = analytics_router(engine(&sidecar, &hfs).await);
+    let app = analytics_router(analytics::AnalyticsState {
+        catalog: Arc::new(analytics::catalog::ViewCatalog::embedded()),
+        engine: Some(Arc::new(engine(&sidecar, &hfs).await)),
+    });
     let res = app
         .oneshot(
             Request::builder()
@@ -219,7 +199,10 @@ async fn cohort_keeps_true_members_and_puts_group() {
         .mount(&hfs)
         .await;
 
-    let app = analytics_router(engine(&sidecar, &hfs).await);
+    let app = analytics_router(analytics::AnalyticsState {
+        catalog: Arc::new(analytics::catalog::ViewCatalog::embedded()),
+        engine: Some(Arc::new(engine(&sidecar, &hfs).await)),
+    });
     let res = app
         .oneshot(
             Request::builder()
@@ -274,7 +257,10 @@ async fn cohort_excludes_false_results() {
         .mount(&hfs)
         .await;
 
-    let app = analytics_router(engine(&sidecar, &hfs).await);
+    let app = analytics_router(analytics::AnalyticsState {
+        catalog: Arc::new(analytics::catalog::ViewCatalog::embedded()),
+        engine: Some(Arc::new(engine(&sidecar, &hfs).await)),
+    });
     let res = app
         .oneshot(
             Request::builder()

@@ -156,11 +156,11 @@ mod tests {
     fn collect_plan_definition_pins_dedupes() {
         let j = r#"{"services":[
             {"id":"a","hook":"patient-view","description":"d","libraryId":"L","libraryVersion":"1","expression":"E",
-             "planDefinitionId":"pd1"},
+             "planDefinitionId":"pd1","planDefinitionVersion":"1"},
             {"id":"b","hook":"patient-view","description":"d","libraryId":"L2","libraryVersion":"2","expression":"E2",
-             "planDefinitionId":"pd1"},
+             "planDefinitionId":"pd1","planDefinitionVersion":"1"},
             {"id":"c","hook":"patient-view","description":"d","libraryId":"L3","libraryVersion":"3","expression":"E3",
-             "planDefinitionId":"pd2"}
+             "planDefinitionId":"pd2","planDefinitionVersion":"1"}
         ]}"#;
         let m = parse_manifest_json(j.as_bytes()).unwrap();
         let pins = collect_plan_definition_pins(&m);
@@ -187,7 +187,7 @@ mod tests {
 
         let j = r#"{"services":[{
             "id":"svc","hook":"patient-view","description":"d",
-            "planDefinitionId":"CMS165","libraryId":"L","libraryVersion":"1","expression":"E"
+            "planDefinitionId":"CMS165","planDefinitionVersion":"1","libraryId":"L","libraryVersion":"1","expression":"E"
         }]}"#;
         let m = parse_manifest_json(j.as_bytes()).unwrap();
 
@@ -223,7 +223,7 @@ mod tests {
 
         let j = r#"{"services":[{
             "id":"svc","hook":"patient-view","description":"d",
-            "planDefinitionId":"Missing","libraryId":"","expression":""
+            "planDefinitionId":"Missing","planDefinitionVersion":"1","libraryId":"","expression":""
         }]}"#;
         let m = parse_manifest_json(j.as_bytes()).unwrap();
 

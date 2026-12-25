@@ -17,6 +17,10 @@ path = "src/lib.rs"
 name = "cds-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "cr-analytics"
+path = "src/bin/cr-analytics.rs"
+
 [features]
 default = ["otel"]
 # OTLP trace export via helios-observability (requires OTEL_EXPORTER_OTLP_ENDPOINT at runtime).
@@ -37,9 +41,13 @@ serde_json = { workspace = true }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "signal"] }
 tower = { version = "0.5", features = ["full"] }
-tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
-uuid = { version = "1", features = ["v5"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+jsonwebtoken = "9"
+subtle = "2"
+arc-swap = "1"
+sha2 = "0.10"
+helios-auth = { path = "../auth" }
 
 [[example]]
 name = "live_sidecar_roundtrip"
@@ -48,8 +56,6 @@ name = "live_sidecar_roundtrip"
 wiremock = "0.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
-# `feedback_hfs_ring` signs bearer tokens for an auth-enabled `hfs`.
-jsonwebtoken = "9"
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

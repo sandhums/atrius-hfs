@@ -1,9 +1,7 @@
 //! Outbound auth for cds-server → clinical HFS writes (GuidanceResponse / Flag).
 //!
-//! Precedence:
-//! 1. `CDS_FEEDBACK_FHIR_BEARER_TOKEN` — static bearer (smoke / short-lived override)
-//! 2. `CDS_FEEDBACK_OAUTH_*` — OAuth2 `client_credentials` with cached access token
-//! 3. none — writes go unauthenticated (401 when HFS auth is on)
+//! Only OAuth2 `client_credentials` is accepted. Startup fails when the
+//! `CDS_FEEDBACK_OAUTH_*` triple is incomplete.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,56 +9,16 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// Resolves a bearer access token for FHIR write requests.
 #[async_trait]
 pub trait FhirWriteAuth: Send + Sync {
-    /// Human-readable mode for startup logs (`static-bearer`, `client-credentials`, `none`).
+    /// Human-readable mode for startup logs.
     fn mode(&self) -> &'static str;
 
-    /// Current access token, or `None` when writes are unauthenticated.
+    /// Current access token.
     async fn bearer_token(&self) -> Result<Option<String>, String>;
-}
-
-/// No credentials attached.
-#[derive(Debug, Default)]
-pub struct NoFhirWriteAuth;
-
-#[async_trait]
-impl FhirWriteAuth for NoFhirWriteAuth {
-    fn mode(&self) -> &'static str {
-        "none"
-    }
-
-    async fn bearer_token(&self) -> Result<Option<String>, String> {
-        Ok(None)
-    }
-}
-
-/// Fixed bearer from `CDS_FEEDBACK_FHIR_BEARER_TOKEN`.
-#[derive(Debug)]
-pub struct StaticBearerAuth {
-    token: String,
-}
-
-impl StaticBearerAuth {
-    pub fn new(token: impl Into<String>) -> Self {
-        Self {
-            token: token.into(),
-        }
-    }
-}
-
-#[async_trait]
-impl FhirWriteAuth for StaticBearerAuth {
-    fn mode(&self) -> &'static str {
-        "static-bearer"
-    }
-
-    async fn bearer_token(&self) -> Result<Option<String>, String> {
-        Ok(Some(self.token.clone()))
-    }
 }
 
 /// OAuth2 client-credentials grant with in-memory cache.
@@ -145,7 +103,6 @@ impl ClientCredentialsAuth {
         } else {
             parsed.expires_in
         };
-        // Refresh ~30s before expiry (floor 1s).
         let ttl = expires_in.saturating_sub(30).max(1);
         debug!(
             client_id = %self.client_id,
@@ -183,27 +140,19 @@ impl FhirWriteAuth for ClientCredentialsAuth {
     }
 }
 
-/// Build write-auth from env-derived pieces.
-///
-/// Static bearer wins over client-credentials when both are set.
+/// Require a complete `CDS_FEEDBACK_OAUTH_*` triple.
 pub fn build_fhir_write_auth(
     http: reqwest::Client,
-    static_bearer: Option<&str>,
     token_url: Option<&str>,
     client_id: Option<&str>,
     client_secret: Option<&str>,
     scope: Option<&str>,
-) -> Arc<dyn FhirWriteAuth> {
-    if let Some(token) = static_bearer.map(str::trim).filter(|s| !s.is_empty()) {
-        return Arc::new(StaticBearerAuth::new(token));
-    }
-
+) -> anyhow::Result<Arc<dyn FhirWriteAuth>> {
     let token_url = token_url.map(str::trim).filter(|s| !s.is_empty());
     let client_id = client_id.map(str::trim).filter(|s| !s.is_empty());
     let client_secret = client_secret.map(str::trim).filter(|s| !s.is_empty());
-
     match (token_url, client_id, client_secret) {
-        (Some(url), Some(id), Some(secret)) => Arc::new(ClientCredentialsAuth::new(
+        (Some(url), Some(id), Some(secret)) => Ok(Arc::new(ClientCredentialsAuth::new(
             http,
             url,
             id,
@@ -212,19 +161,15 @@ pub fn build_fhir_write_auth(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-        )),
-        (None, None, None) => Arc::new(NoFhirWriteAuth),
-        _ => {
-            warn!(
-                "incomplete CDS_FEEDBACK_OAUTH_* (need TOKEN_URL + CLIENT_ID + CLIENT_SECRET); \
-                 FHIR writes will be unauthenticated"
-            );
-            Arc::new(NoFhirWriteAuth)
-        }
+        ))),
+        _ => anyhow::bail!(
+            "CDS_FEEDBACK_OAUTH_TOKEN_URL, CDS_FEEDBACK_OAUTH_CLIENT_ID and \
+             CDS_FEEDBACK_OAUTH_CLIENT_SECRET are required"
+        ),
     }
 }
 
-/// Attach bearer (when present) to a request builder.
+/// Attach bearer to a request builder.
 pub async fn authorize_request(
     auth: &dyn FhirWriteAuth,
     mut req: reqwest::RequestBuilder,
@@ -235,6 +180,44 @@ pub async fn authorize_request(
     Ok(req)
 }
 
+/// Fixed bearer used by HTTP tests. Production startup never constructs this.
+pub struct FixedBearerAuth {
+    token: String,
+}
+
+impl FixedBearerAuth {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self {
+            token: token.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl FhirWriteAuth for FixedBearerAuth {
+    fn mode(&self) -> &'static str {
+        "fixed-bearer"
+    }
+
+    async fn bearer_token(&self) -> Result<Option<String>, String> {
+        Ok(Some(self.token.clone()))
+    }
+}
+
+/// Decode `tenant_id` from a JWT payload without verifying the signature.
+pub fn jwt_tenant_claim(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let decoded =
+        base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    value
+        .get("tenant_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,22 +225,14 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
-    async fn static_bearer_returns_token() {
-        let auth = StaticBearerAuth::new("tok-123");
-        assert_eq!(auth.mode(), "static-bearer");
-        assert_eq!(
-            auth.bearer_token().await.unwrap().as_deref(),
-            Some("tok-123")
-        );
-    }
-
-    #[tokio::test]
     async fn client_credentials_mints_and_caches() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/token"))
             .and(body_string_contains("grant_type=client_credentials"))
-            .and(body_string_contains("client_id=cds-backend-client"))
+            .and(body_string_contains(
+                "client_id=cds-backend-atrius-gurugram",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "access_token": "access-1",
                 "expires_in": 300,
@@ -270,7 +245,7 @@ mod tests {
         let auth = ClientCredentialsAuth::new(
             reqwest::Client::new(),
             format!("{}/token", server.uri()),
-            "cds-backend-client",
+            "cds-backend-atrius-gurugram",
             "cds-backend-secret",
             None,
         );
@@ -279,53 +254,24 @@ mod tests {
             auth.bearer_token().await.unwrap().as_deref(),
             Some("access-1")
         );
-        // Second call hits cache — mock expects only one POST.
         assert_eq!(
             auth.bearer_token().await.unwrap().as_deref(),
             Some("access-1")
         );
     }
 
-    #[tokio::test]
-    async fn build_prefers_static_over_oauth() {
-        let auth = build_fhir_write_auth(
+    #[test]
+    fn incomplete_oauth_is_rejected() {
+        let err = match build_fhir_write_auth(
             reqwest::Client::new(),
-            Some("static-tok"),
             Some("http://example/token"),
-            Some("id"),
-            Some("secret"),
-            None,
-        );
-        assert_eq!(auth.mode(), "static-bearer");
-        assert_eq!(
-            auth.bearer_token().await.unwrap().as_deref(),
-            Some("static-tok")
-        );
-    }
-
-    #[tokio::test]
-    async fn build_oauth_when_complete() {
-        let auth = build_fhir_write_auth(
-            reqwest::Client::new(),
-            None,
-            Some("http://example/token"),
-            Some("cds-backend-client"),
-            Some("secret"),
-            Some("system/*.cruds"),
-        );
-        assert_eq!(auth.mode(), "client-credentials");
-    }
-
-    #[tokio::test]
-    async fn build_none_when_incomplete_oauth() {
-        let auth = build_fhir_write_auth(
-            reqwest::Client::new(),
-            None,
-            Some("http://example/token"),
-            Some("cds-backend-client"),
+            Some("cds-backend-atrius-gurugram"),
             None,
             None,
-        );
-        assert_eq!(auth.mode(), "none");
+        ) {
+            Ok(_) => panic!("incomplete oauth must fail"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("CDS_FEEDBACK_OAUTH"));
     }
 }

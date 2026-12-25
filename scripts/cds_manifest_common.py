@@ -177,6 +177,51 @@ def _prefetch_key_for_type(resource_type: str, used: set[str]) -> str:
     return f"{base}-{n}"
 
 
+# Order-sign services whose failure must be an acknowledged clinician decision.
+ORDER_SIGN_ACKNOWLEDGE_IDS = frozenset({"atrius-ddi-check", "atrius-renal-dosing"})
+
+_PREFETCH_TYPE_RE = re.compile(r"^([A-Z][A-Za-z]+)")
+
+
+def resource_types_from_prefetch(prefetch: dict[str, str] | None) -> set[str]:
+    types: set[str] = set()
+    for template in (prefetch or {}).values():
+        match = _PREFETCH_TYPE_RE.match(str(template).strip())
+        if match:
+            types.add(match.group(1))
+    return types
+
+
+def resource_types_from_data_requirements(
+    data_requirements: list[dict[str, Any]] | None,
+) -> set[str]:
+    types: set[str] = set()
+    for req in data_requirements or []:
+        resource_type = str(req.get("type") or "").strip()
+        if resource_type and resource_type != "Resource":
+            types.add(resource_type)
+    return types
+
+
+def fhir_scopes_for_service(
+    prefetch: dict[str, str] | None,
+    data_requirements: list[dict[str, Any]] | None,
+) -> list[str]:
+    """SMART read scopes for every resource type the service reads."""
+    types = resource_types_from_prefetch(prefetch) | resource_types_from_data_requirements(
+        data_requirements
+    )
+    return [f"user/{resource_type}.rs" for resource_type in sorted(types)]
+
+
+def failure_policy_for_service(service_id: str, hook: str) -> str | None:
+    if hook != "order-sign":
+        return None
+    if service_id in ORDER_SIGN_ACKNOWLEDGE_IDS:
+        return "acknowledge"
+    return "warn"
+
+
 def data_requirements_to_prefetch(
     data_requirements: list[dict[str, Any]] | None,
 ) -> dict[str, str]:

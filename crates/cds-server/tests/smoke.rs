@@ -5,12 +5,13 @@ use axum::{
     http::{Request, StatusCode},
 };
 use cds_server::{
-    AppState, build_router,
-    kr_manifest::{demo_manifest, parse_manifest_json},
-    services::{CdsEvalBackend, registry_from_manifest},
+    build_router,
+    kr_manifest::parse_manifest_json,
+    services::CdsEvalBackend,
+    test_support::{app_state, demo_invoke_body, demo_state, sign_jwt},
 };
 use serde_json::json;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use tower::ServiceExt;
 
 fn ensure_test_metrics() {
@@ -20,19 +21,20 @@ fn ensure_test_metrics() {
     });
 }
 
-fn demo_state() -> AppState {
-    ensure_test_metrics();
-    AppState {
-        registry: registry_from_manifest(&demo_manifest(), CdsEvalBackend::Demo, None),
-        kr_readiness: None,
-        subscription_notify: None,
-        analytics: cds_server::analytics::AnalyticsState::default(),
-    }
+fn authed(method: &str, path: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {}", sign_jwt(path)))
+        .header("content-type", "application/json")
+        .body(body)
+        .unwrap()
 }
 
 #[tokio::test]
 async fn health_ok() {
-    let app = build_router(demo_state(), false);
+    ensure_test_metrics();
+    let app = build_router(demo_state());
     let res = app
         .oneshot(
             Request::builder()
@@ -46,8 +48,9 @@ async fn health_ok() {
 }
 
 #[tokio::test]
-async fn discovery_includes_service_id() {
-    let app = build_router(demo_state(), false);
+async fn unauthenticated_discovery_is_401() {
+    ensure_test_metrics();
+    let app = build_router(demo_state());
     let res = app
         .oneshot(
             Request::builder()
@@ -55,6 +58,22 @@ async fn discovery_includes_service_id() {
                 .body(Body::empty())
                 .unwrap(),
         )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["resourceType"], "OperationOutcome");
+}
+
+#[tokio::test]
+async fn discovery_includes_service_id() {
+    ensure_test_metrics();
+    let app = build_router(demo_state());
+    let res = app
+        .oneshot(authed("GET", "/cds-services", Body::empty()))
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -71,24 +90,15 @@ async fn discovery_includes_service_id() {
 
 #[tokio::test]
 async fn patient_view_hook_returns_cards() {
-    let app = build_router(demo_state(), false);
-    let payload = json!({
-        "hook": "patient-view",
-        "hookInstance": "550e8400-e29b-41d4-a716-446655440000",
-        "context": {
-            "userId": "Practitioner/1",
-            "patientId": "1288992"
-        }
-    });
+    ensure_test_metrics();
+    let app = build_router(demo_state());
+    let payload = demo_invoke_body("1288992");
     let res = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/cds-services/atrius-patient-view")
-                .header("content-type", "application/json")
-                .body(Body::from(payload.to_string()))
-                .unwrap(),
-        )
+        .oneshot(authed(
+            "POST",
+            "/cds-services/atrius-patient-view",
+            Body::from(payload.to_string()),
+        ))
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -98,6 +108,12 @@ async fn patient_view_hook_returns_cards() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let cards = v["cards"].as_array().expect("cards");
     assert!(!cards.is_empty());
+    let uuid = cards[0]["uuid"].as_str().expect("uuid");
+    assert_ne!(uuid, "atrius-patient-view");
+    assert_eq!(
+        cards[0]["extension"]["https://atrius.in/fhir/cds-hooks/extension/plan-action-id"],
+        "atrius-patient-view"
+    );
 }
 
 #[tokio::test]
@@ -111,18 +127,24 @@ async fn encounter_start_hook_returns_cards() {
     }]}"#;
     let m = parse_manifest_json(json.as_bytes()).unwrap();
     ensure_test_metrics();
-    let app = build_router(
-        AppState {
-            registry: registry_from_manifest(&m, CdsEvalBackend::Demo, None),
-            kr_readiness: None,
-            subscription_notify: None,
-            analytics: cds_server::analytics::AnalyticsState::default(),
-        },
-        false,
-    );
+    let app = build_router(app_state(
+        &m,
+        CdsEvalBackend::Demo,
+        None,
+        Arc::new(cds_server::invocation_ledger::InvocationLedger::new()),
+    ));
     let payload = json!({
         "hook": "encounter-start",
         "hookInstance": "550e8400-e29b-41d4-a716-446655440000",
+        "fhirServer": "http://127.0.0.1:8082",
+        "fhirAuthorization": {
+            "access_token": "tok",
+            "token_type": "Bearer",
+            "expires_in": 300,
+            "scope": "openid",
+            "subject": "Practitioner/1",
+            "patient": "1288992"
+        },
         "context": {
             "userId": "Practitioner/1",
             "patientId": "1288992",
@@ -130,14 +152,11 @@ async fn encounter_start_hook_returns_cards() {
         }
     });
     let res = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/cds-services/er-chest-pain")
-                .header("content-type", "application/json")
-                .body(Body::from(payload.to_string()))
-                .unwrap(),
-        )
+        .oneshot(authed(
+            "POST",
+            "/cds-services/er-chest-pain",
+            Body::from(payload.to_string()),
+        ))
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -151,22 +170,14 @@ async fn discovery_lists_multiple_kr_manifest_services() {
     ]}"#;
     let m = parse_manifest_json(json.as_bytes()).unwrap();
     ensure_test_metrics();
-    let app = build_router(
-        AppState {
-            registry: registry_from_manifest(&m, CdsEvalBackend::Demo, None),
-            kr_readiness: None,
-            subscription_notify: None,
-            analytics: cds_server::analytics::AnalyticsState::default(),
-        },
-        false,
-    );
+    let app = build_router(app_state(
+        &m,
+        CdsEvalBackend::Demo,
+        None,
+        Arc::new(cds_server::invocation_ledger::InvocationLedger::new()),
+    ));
     let res = app
-        .oneshot(
-            Request::builder()
-                .uri("/cds-services")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(authed("GET", "/cds-services", Body::empty()))
         .await
         .unwrap();
     let body = axum::body::to_bytes(res.into_body(), usize::MAX)
@@ -184,8 +195,20 @@ async fn discovery_lists_multiple_kr_manifest_services() {
 }
 
 #[tokio::test]
+async fn analytics_routes_are_absent() {
+    ensure_test_metrics();
+    let app = build_router(demo_state());
+    let res = app
+        .oneshot(authed("POST", "/v1/measure/evaluate", Body::from("{}")))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn metrics_endpoint_exposes_prometheus_text() {
-    let app = build_router(demo_state(), false);
+    ensure_test_metrics();
+    let app = build_router(demo_state());
     let res = app
         .oneshot(
             Request::builder()

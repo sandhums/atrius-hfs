@@ -337,6 +337,10 @@ pub struct Suggestion {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "actionSelectionBehavior")]
     pub action_selection_behavior: Option<ActionSelectionBehavior>,
+
+    /// Extension data. Keys should use reverse-domain-name notation for global uniqueness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension: Option<HashMap<String, serde_json::Value>>,
 }
 
 /// Selection behavior for actions within a [`Suggestion`].
@@ -750,6 +754,7 @@ mod tests {
                     resource_id: None,
                 }]),
                 action_selection_behavior: None,
+                extension: None,
             }]),
             selection_behavior: Some(SelectionBehavior::AtMostOne),
             override_reasons: None,
@@ -760,6 +765,33 @@ mod tests {
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["selectionBehavior"], "at-most-one");
         assert_eq!(json["suggestions"][0]["isRecommended"], true);
+        assert!(json["suggestions"][0].get("extension").is_none());
+    }
+
+    #[test]
+    fn suggestion_extension_round_trips_and_omits_when_none() {
+        let mut suggestion = Suggestion {
+            label: "Order ECG".into(),
+            uuid: Some("s1".into()),
+            is_recommended: None,
+            actions: None,
+            action_selection_behavior: None,
+            extension: None,
+        };
+        let omitted = serde_json::to_value(&suggestion).unwrap();
+        assert!(omitted.get("extension").is_none());
+
+        suggestion.extension = Some(HashMap::from([(
+            "https://atrius.in/fhir/cds-hooks/extension/plan-action-id".into(),
+            serde_json::json!("acs-ecg"),
+        )]));
+        let json = serde_json::to_value(&suggestion).unwrap();
+        assert_eq!(
+            json["extension"]["https://atrius.in/fhir/cds-hooks/extension/plan-action-id"],
+            "acs-ecg"
+        );
+        let back: Suggestion = serde_json::from_value(json).unwrap();
+        assert_eq!(back, suggestion);
     }
 
     #[test]

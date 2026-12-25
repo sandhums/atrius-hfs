@@ -106,11 +106,61 @@ if [[ -n "$KR_MANIFEST_BINARY_ID" ]]; then
   GEN_ARGS+=(--upload-binary-id "$KR_MANIFEST_BINARY_ID")
 fi
 python3 scripts/generate-cds-hooks-manifest.py "${GEN_ARGS[@]}"
+# Keep the Atrius-authored subset (no extra pathway ids that live only on the full KR catalog).
+python3 - "$MANIFEST_OUT" "$REPO_ROOT/manifests/cds-services-kr-ecqm.json" <<'PY'
+import json, sys
+from pathlib import Path
+src, dest = Path(sys.argv[1]), Path(sys.argv[2])
+full = json.loads(src.read_text())
+keep = {
+    "atrius-critical-labs",
+    "atrius-ddi-check",
+    "atrius-imaging-appropriateness",
+    "atrius-preventive-care",
+    "atrius-renal-dosing",
+    "atriuscms165controllinghighbp",
+    "er-chest-pain-pathway",
+    "er-acute-breathlessness-pathway",
+    "hf-admission-protocol",
+    "sepsis-bundle",
+    "surgical-safety-checklist-rule",
+}
+subset = {"services": [s for s in full.get("services", []) if s.get("id") in keep]}
+dest.write_text(json.dumps(subset, indent=2, ensure_ascii=False) + "\n")
+print(f"Wrote {dest} ({len(subset['services'])} services)", file=sys.stderr)
+PY
+
+reload_catalog() {
+  local url="$1"
+  local token="${CDS_ADMIN_TOKEN:-local-cds-admin-token}"
+  if ! curl -sf -o /dev/null "${url%/}/health"; then
+    echo "skip catalog reload at $url (cds-server not reachable)" >&2
+    return 0
+  fi
+  local code
+  code="$(curl -sS -o /tmp/cds-catalog-reload.json -w '%{http_code}' \
+    -X POST "${url%/}/admin/catalog/reload" \
+    -H "Authorization: Bearer ${token}" || true)"
+  if [[ "$code" != "200" && "$code" != "204" ]]; then
+    echo "error: catalog reload HTTP $code from $url" >&2
+    cat /tmp/cds-catalog-reload.json >&2 || true
+    return 1
+  fi
+  echo "reloaded catalog at $url" >&2
+}
+
+# After the Binary is written, swap the in-memory catalog on every tenant cds-server.
+CDS_RELOAD_URLS="${CDS_RELOAD_URLS:-${CDS_SERVER_URL:-http://127.0.0.1:8095} ${CDS_SERVER_URL_GOA:-http://127.0.0.1:8097}}"
+if [[ -n "$KR_MANIFEST_BINARY_ID" ]]; then
+  for reload_url in $CDS_RELOAD_URLS; do
+    reload_catalog "$reload_url" || true
+  done
+fi
 
 echo "Done ($PLAN_COUNT PlanDefinition(s) on KR)." >&2
 if [[ -n "$KR_MANIFEST_BINARY_ID" ]]; then
-  echo "Restart cds-server with CDS_KR_SERVICES_BINARY_ID=$KR_MANIFEST_BINARY_ID (or CDS_SERVICES_MANIFEST_PATH=$MANIFEST_OUT)" >&2
+  echo "Catalog Binary/$KR_MANIFEST_BINARY_ID written. Reload each tenant cds-server (POST /admin/catalog/reload) instead of restarting." >&2
 else
-  echo "Restart cds-server with CDS_SERVICES_MANIFEST_PATH=$MANIFEST_OUT" >&2
+  echo "Local manifest written to $MANIFEST_OUT. Reload cds-server or set CDS_SERVICES_MANIFEST_PATH=$MANIFEST_OUT" >&2
 fi
 echo "Smoke: ./scripts/cds-cms165-prefetch-smoke.sh --apply" >&2

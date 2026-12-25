@@ -20,6 +20,7 @@ use crate::canonicals::{
     CDS_HOOKS_CARD_IDENTIFIER_SYSTEM, CDS_OVERRIDE_REASON_SYSTEM,
 };
 use crate::fhir_write_auth::{FhirWriteAuth, authorize_request};
+use crate::invocation_ledger::{InvocationLedger, LedgerEntry};
 
 /// RFC 4122 OID namespace used to mint the card-identifier UUID v5 namespace.
 const OID_NAMESPACE: Uuid = Uuid::from_bytes([
@@ -67,7 +68,8 @@ pub struct FeedbackStore {
     http: reqwest::Client,
     fhir_base_url: String,
     auth: Arc<dyn FhirWriteAuth>,
-    tenant_id: Option<String>,
+    tenant_id: String,
+    ledger: Arc<InvocationLedger>,
 }
 
 impl std::fmt::Debug for FeedbackStore {
@@ -85,13 +87,15 @@ impl FeedbackStore {
         http: reqwest::Client,
         fhir_base_url: impl Into<String>,
         auth: Arc<dyn FhirWriteAuth>,
-        tenant_id: Option<String>,
+        tenant_id: String,
+        ledger: Arc<InvocationLedger>,
     ) -> Self {
         Self {
             http,
             fhir_base_url: fhir_base_url.into(),
             auth,
-            tenant_id: tenant_id.filter(|t| !t.trim().is_empty()),
+            tenant_id,
+            ledger,
         }
     }
 
@@ -103,24 +107,18 @@ impl FeedbackStore {
     pub async fn record(
         &self,
         service_id: &str,
-        plan_definition_url: Option<&str>,
         request: &AtriusFeedbackRequest,
     ) -> Result<(), CdsHooksError> {
-        let ctx = validated_context(request, self.tenant_id.as_deref())?;
+        let ctx = validated_context(request, &self.tenant_id)?;
         for feedback in &request.feedback {
+            let entry = lookup_ledger_entry(&self.ledger, service_id, feedback, ctx)?;
             let id = guidance_response_id(
-                &ctx.tenant_id,
+                &entry.tenant,
                 service_id,
-                &ctx.hook_instance,
+                &entry.hook_instance,
                 &feedback.card,
             );
-            let resource = guidance_response_for_feedback(
-                &id,
-                service_id,
-                plan_definition_url,
-                feedback,
-                ctx,
-            )?;
+            let resource = guidance_response_for_feedback(&id, feedback, &entry)?;
             self.put_guidance_response(service_id, &feedback.card, &id, resource)
                 .await?;
         }
@@ -143,7 +141,7 @@ impl FeedbackStore {
             .put(&url)
             .header("Content-Type", "application/fhir+json")
             .json(&resource);
-        let mut req = authorize_request(self.auth.as_ref(), req)
+        let req = authorize_request(self.auth.as_ref(), req)
             .await
             .map_err(|e| {
                 error!(
@@ -152,10 +150,6 @@ impl FeedbackStore {
                 );
                 CdsHooksError::BadGateway(format!("feedback write auth failed: {e}"))
             })?;
-        if let Some(ref tenant) = self.tenant_id {
-            req = req.header("X-Tenant-ID", tenant);
-        }
-
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 debug!(
@@ -212,13 +206,8 @@ pub fn guidance_response_id(
 
 fn validated_context<'a>(
     request: &'a AtriusFeedbackRequest,
-    configured_tenant: Option<&str>,
+    configured_tenant: &str,
 ) -> Result<&'a AtriusFeedbackContext, CdsHooksError> {
-    let Some(configured) = configured_tenant.map(str::trim).filter(|t| !t.is_empty()) else {
-        return Err(CdsHooksError::BadGateway(
-            "CDS_FEEDBACK_FHIR_TENANT_ID is not set".into(),
-        ));
-    };
     let Some(ctx) = request.atrius_context.as_ref() else {
         return Err(CdsHooksError::InvalidContext(
             "atriusContext is required".into(),
@@ -236,21 +225,57 @@ fn validated_context<'a>(
             )));
         }
     }
-    if ctx.tenant_id.trim() != configured {
+    if ctx.tenant_id.trim() != configured_tenant {
         return Err(CdsHooksError::InvalidContext(
-            "atriusContext.tenantId does not match CDS_FEEDBACK_FHIR_TENANT_ID".into(),
+            "atriusContext.tenantId does not match CDS_TENANT_ID".into(),
         ));
     }
     Ok(ctx)
 }
 
+fn lookup_ledger_entry(
+    ledger: &InvocationLedger,
+    service_id: &str,
+    feedback: &Feedback,
+    ctx: &AtriusFeedbackContext,
+) -> Result<LedgerEntry, CdsHooksError> {
+    let Some(entry) = ledger.get(&feedback.card) else {
+        return Err(CdsHooksError::NotFound(
+            "feedback card uuid is not in the invocation ledger".into(),
+        ));
+    };
+    if entry.service_id != service_id {
+        return Err(CdsHooksError::NotFound(
+            "feedback card uuid was not issued by this service".into(),
+        ));
+    }
+    let practitioner = format!("Practitioner/{}", ctx.practitioner_id.trim());
+    if entry.tenant != ctx.tenant_id.trim()
+        || entry.patient_id != ctx.patient_id.trim()
+        || entry.hook_instance != ctx.hook_instance.trim()
+        || entry.user_id != practitioner
+    {
+        return Err(CdsHooksError::Conflict(
+            "feedback atriusContext does not match the invocation ledger".into(),
+        ));
+    }
+    if let Some(ref accepted) = feedback.accepted_suggestions {
+        for suggestion in accepted {
+            if !entry.suggestions.contains_key(&suggestion.id) {
+                return Err(CdsHooksError::InvalidContext(
+                    "acceptedSuggestions id is not a suggestion uuid of this card".into(),
+                ));
+            }
+        }
+    }
+    Ok(entry)
+}
+
 /// Build the FHIR R4 GuidanceResponse for one feedback entry.
 fn guidance_response_for_feedback(
     id: &str,
-    service_id: &str,
-    plan_definition_url: Option<&str>,
     feedback: &Feedback,
-    ctx: &AtriusFeedbackContext,
+    entry: &LedgerEntry,
 ) -> Result<Value, CdsHooksError> {
     let outcome_code = match feedback.outcome {
         FeedbackOutcome::Accepted => "accepted",
@@ -264,16 +289,21 @@ fn guidance_response_for_feedback(
         }),
         json!({
             "url": CDS_FEEDBACK_CLINICIAN_EXTENSION,
-            "valueReference": { "reference": format!("Practitioner/{}", ctx.practitioner_id.trim()) }
+            "valueReference": { "reference": entry.user_id.clone() }
         }),
     ];
     if feedback.outcome == FeedbackOutcome::Accepted
         && let Some(ref accepted) = feedback.accepted_suggestions
     {
         for suggestion in accepted {
+            let action_id = entry
+                .suggestions
+                .get(&suggestion.id)
+                .cloned()
+                .unwrap_or_else(|| suggestion.id.clone());
             extensions.push(json!({
                 "url": CDS_ACCEPTED_SUGGESTION_EXTENSION,
-                "valueString": suggestion.id
+                "valueString": action_id
             }));
         }
     }
@@ -289,29 +319,21 @@ fn guidance_response_for_feedback(
         }],
         "requestIdentifier": {
             "system": HOOK_INSTANCE_SYSTEM,
-            "value": hook_instance_urn(&ctx.hook_instance)
+            "value": hook_instance_urn(&entry.hook_instance)
         },
-        "subject": { "reference": format!("Patient/{}", ctx.patient_id.trim()) },
+        "subject": { "reference": format!("Patient/{}", entry.patient_id.trim()) },
         "occurrenceDateTime": feedback.outcome_timestamp.to_rfc3339(),
-        "extension": extensions
+        "extension": extensions,
+        "moduleCanonical": entry.plan_definition
     });
 
-    if let Some(encounter_id) = ctx
+    if let Some(encounter_id) = entry
         .encounter_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         resource["encounter"] = json!({ "reference": format!("Encounter/{encounter_id}") });
-    }
-
-    match plan_definition_url {
-        Some(url) if !url.trim().is_empty() => {
-            resource["moduleCanonical"] = json!(url);
-        }
-        _ => {
-            resource["moduleUri"] = json!(format!("urn:atrius:cds-service:{service_id}"));
-        }
     }
 
     if feedback.outcome == FeedbackOutcome::Overridden {
@@ -404,14 +426,21 @@ mod tests {
     use super::*;
     use helios_cds_hooks::{AcceptedSuggestion, Coding, OverrideReason};
 
-    fn ctx() -> AtriusFeedbackContext {
-        AtriusFeedbackContext {
-            patient_id: "pat-1".into(),
-            practitioner_id: "prac-1".into(),
-            hook_instance: "hook-1".into(),
-            tenant_id: "atrius-gurugram".into(),
-            encounter_id: Some("enc-1".into()),
-        }
+    fn ledger_entry() -> LedgerEntry {
+        let mut entry = LedgerEntry::new(
+            "atrius-gurugram".into(),
+            "er-chest-pain-pathway".into(),
+            "hook-1".into(),
+            "pat-1".into(),
+            Some("enc-1".into()),
+            "Practitioner/prac-1".into(),
+            "https://atrius.in/fhir/PlanDefinition/er-chest-pain-pathway|1.0.0".into(),
+            "branch-acs".into(),
+        );
+        entry
+            .suggestions
+            .insert("sug-uuid".into(), "acs-ecg".into());
+        entry
     }
 
     fn feedback(outcome: FeedbackOutcome) -> Feedback {
@@ -419,7 +448,7 @@ mod tests {
             card: "card-1".into(),
             outcome,
             accepted_suggestions: Some(vec![AcceptedSuggestion {
-                id: "acs-ecg".into(),
+                id: "sug-uuid".into(),
             }]),
             override_reason: Some(OverrideReason {
                 reason: Some(Coding {
@@ -464,10 +493,8 @@ mod tests {
         );
         let gr = guidance_response_for_feedback(
             &id,
-            "er-chest-pain-pathway",
-            Some("https://atrius.in/fhir/PlanDefinition/er-chest-pain-pathway"),
             &feedback(FeedbackOutcome::Accepted),
-            &ctx(),
+            &ledger_entry(),
         )
         .unwrap();
         assert_eq!(gr["id"], id);
@@ -484,27 +511,26 @@ mod tests {
             "Practitioner/prac-1"
         );
         assert_eq!(gr["extension"][2]["valueString"], "acs-ecg");
-        assert!(
-            gr["moduleCanonical"]
-                .as_str()
-                .unwrap()
-                .contains("er-chest-pain-pathway")
+        assert_eq!(
+            gr["moduleCanonical"],
+            "https://atrius.in/fhir/PlanDefinition/er-chest-pain-pathway|1.0.0"
         );
         assert_eq!(gr["note"][0]["text"], "Not applicable for this patient");
         assert!(gr.get("reasonCode").is_none());
     }
 
     #[test]
-    fn falls_back_to_module_uri_without_plan_definition() {
+    fn overridden_feedback_keeps_module_canonical() {
         let gr = guidance_response_for_feedback(
             "id-1",
-            "svc-x",
-            None,
             &feedback(FeedbackOutcome::Overridden),
-            &ctx(),
+            &ledger_entry(),
         )
         .unwrap();
-        assert_eq!(gr["moduleUri"], "urn:atrius:cds-service:svc-x");
+        assert_eq!(
+            gr["moduleCanonical"],
+            "https://atrius.in/fhir/PlanDefinition/er-chest-pain-pathway|1.0.0"
+        );
         assert_eq!(gr["extension"][0]["valueCode"], "overridden");
         assert_eq!(
             gr["reasonCode"][0]["coding"][0]["code"],
@@ -524,7 +550,7 @@ mod tests {
     fn missing_override_reason_is_invalid_context() {
         let mut fb = feedback(FeedbackOutcome::Overridden);
         fb.override_reason = None;
-        let err = guidance_response_for_feedback("id-1", "svc", None, &fb, &ctx()).unwrap_err();
+        let err = guidance_response_for_feedback("id-1", &fb, &ledger_entry()).unwrap_err();
         assert!(matches!(err, CdsHooksError::InvalidContext(_)));
         assert_eq!(err.status_code(), 400);
     }
@@ -539,22 +565,17 @@ mod tests {
             .as_mut()
             .unwrap()
             .code = "made-up".into();
-        let err = guidance_response_for_feedback("id-1", "svc", None, &fb, &ctx()).unwrap_err();
+        let err = guidance_response_for_feedback("id-1", &fb, &ledger_entry()).unwrap_err();
         assert!(matches!(err, CdsHooksError::InvalidContext(_)));
     }
 
     #[test]
     fn omitted_encounter_when_blank() {
-        let mut c = ctx();
-        c.encounter_id = Some("  ".into());
-        let gr = guidance_response_for_feedback(
-            "id-1",
-            "svc",
-            None,
-            &feedback(FeedbackOutcome::Accepted),
-            &c,
-        )
-        .unwrap();
+        let mut entry = ledger_entry();
+        entry.encounter_id = Some("  ".into());
+        let gr =
+            guidance_response_for_feedback("id-1", &feedback(FeedbackOutcome::Accepted), &entry)
+                .unwrap();
         assert!(gr.get("encounter").is_none());
     }
 

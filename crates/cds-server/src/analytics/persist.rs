@@ -29,7 +29,6 @@ pub struct FhirPersister {
     http: reqwest::Client,
     fhir_base_url: String,
     auth: Arc<dyn FhirWriteAuth>,
-    tenant_id: Option<String>,
 }
 
 impl std::fmt::Debug for FhirPersister {
@@ -37,7 +36,6 @@ impl std::fmt::Debug for FhirPersister {
         f.debug_struct("FhirPersister")
             .field("fhir_base_url", &self.fhir_base_url)
             .field("auth_mode", &self.auth.mode())
-            .field("tenant_id", &self.tenant_id)
             .finish_non_exhaustive()
     }
 }
@@ -47,13 +45,11 @@ impl FhirPersister {
         http: reqwest::Client,
         fhir_base_url: impl Into<String>,
         auth: Arc<dyn FhirWriteAuth>,
-        tenant_id: Option<String>,
     ) -> Self {
         Self {
             http,
             fhir_base_url: fhir_base_url.into().trim_end_matches('/').to_string(),
             auth,
-            tenant_id: tenant_id.filter(|t| !t.trim().is_empty()),
         }
     }
 
@@ -85,12 +81,9 @@ impl FhirPersister {
             .header("Content-Type", "application/fhir+json")
             .header("Accept", "application/fhir+json")
             .json(resource);
-        let mut req = authorize_request(self.auth.as_ref(), req)
+        let req = authorize_request(self.auth.as_ref(), req)
             .await
             .map_err(PersistError::Auth)?;
-        if let Some(ref tenant) = self.tenant_id {
-            req = req.header("X-Tenant-ID", tenant);
-        }
 
         let resp = req
             .send()

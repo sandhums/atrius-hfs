@@ -30,6 +30,7 @@ pub struct ClinicalReasoningClient {
     http: Client,
     base: Url,
     timeout: std::time::Duration,
+    client_token: Option<String>,
 }
 
 impl ClinicalReasoningClient {
@@ -48,6 +49,7 @@ impl ClinicalReasoningClient {
             http,
             base,
             timeout: config.request_timeout,
+            client_token: config.client_token,
         })
     }
 
@@ -108,9 +110,11 @@ impl ClinicalReasoningClient {
             ClinicalReasoningError::InvalidUrl(format!("{} + {}: {}", self.base, path, e))
         })?;
 
-        let resp = self
-            .http
-            .post(url)
+        let mut req = self.http.post(url);
+        if let Some(ref token) = self.client_token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| ClinicalReasoningError::Http(e.to_string()))?;
@@ -141,10 +145,11 @@ impl ClinicalReasoningClient {
             ClinicalReasoningError::InvalidUrl(format!("{} + {}: {}", self.base, path, e))
         })?;
 
-        let resp = self
-            .http
-            .post(url)
-            .json(request)
+        let mut req = self.http.post(url).json(request);
+        if let Some(ref token) = self.client_token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| ClinicalReasoningError::Http(e.to_string()))?;

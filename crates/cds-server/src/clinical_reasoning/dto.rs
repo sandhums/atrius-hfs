@@ -176,6 +176,9 @@ pub struct ApplyPlanDefinitionResponse {
     pub care_plan: Value,
     /// Extracted RequestGroup for CDS card mapping.
     pub request_group: Value,
+    /// Version of the PlanDefinition the sidecar applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_definition_version: Option<String>,
 }
 
 impl ApplyPlanDefinitionResponse {

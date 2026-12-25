@@ -33,7 +33,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cds_manifest_common import (
     DEFAULT_KR_BASE_URL,
     data_requirements_to_prefetch,
+    failure_policy_for_service,
     fetch_paged_resources,
+    fhir_scopes_for_service,
     human_title,
     kr_put_binary,
     missing_plandefinitions_help,
@@ -193,29 +195,39 @@ def manifest_from_plans(
         seen_ids.add(sid)
 
         hook = plan_definition_hook(plan, default_hook)
-        prefetch = data_requirements_to_prefetch(
-            plan_definition_data_requirements(plan)
-        )
+        plan_requirements = plan_definition_data_requirements(plan)
+        library_requirements = list(library.get("dataRequirement") or [])
+        prefetch = data_requirements_to_prefetch(plan_requirements)
         description = plan.get("description") or (
             f"PlanDefinition/{plan.get('id')} — {expression}"
         )
+        plan_version = str(plan.get("version") or "").strip()
+        if not plan_version:
+            skipped.append(f"{plan.get('id', '?')} (PlanDefinition.version missing)")
+            continue
 
-        services.append(
-            {
-                "id": sid,
-                "hook": hook,
-                "title": plan.get("title") or human_title(library_id, expression),
-                "description": description,
-                "prefetch": prefetch,
-                "libraryId": library_id,
-                "libraryVersion": library.get("version"),
-                "expression": expression,
-                "resolveFromFhir": True,
-                "cdsHooksVersion": "1.0",
-                "planDefinitionId": plan.get("id"),
-                "planDefinitionUrl": plan.get("url"),
-            }
-        )
+        service = {
+            "id": sid,
+            "hook": hook,
+            "title": plan.get("title") or human_title(library_id, expression),
+            "description": description,
+            "prefetch": prefetch,
+            "libraryId": library_id,
+            "libraryVersion": library.get("version"),
+            "expression": expression,
+            "resolveFromFhir": True,
+            "cdsHooksVersion": "1.0",
+            "planDefinitionId": plan.get("id"),
+            "planDefinitionUrl": plan.get("url"),
+            "planDefinitionVersion": plan_version,
+            "fhirScopes": fhir_scopes_for_service(
+                prefetch, plan_requirements + library_requirements
+            ),
+        }
+        policy = failure_policy_for_service(sid, hook)
+        if policy:
+            service["failurePolicy"] = policy
+        services.append(service)
 
     return {"services": services}, skipped
 

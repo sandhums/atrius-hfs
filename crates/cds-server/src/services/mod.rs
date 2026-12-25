@@ -37,7 +37,7 @@ use crate::apply_context::{apply_hook_context, apply_hook_context_to_builder};
 use crate::config::EvalTargets;
 use crate::cr_error::map_clinical_reasoning_err;
 use crate::feedback_store::{AtriusFeedbackRequest, FeedbackStore};
-use crate::fhir_authorization::{FhirAccessPolicy, resolve_clinical_fhir_access};
+use crate::fhir_authorization::resolve_clinical_fhir_access;
 use crate::hook_context::parse_invoke_hook_context;
 use crate::invoke_metrics::log_invoke_completed;
 use crate::kr_manifest::ManifestService;
@@ -58,10 +58,12 @@ pub enum CdsEvalBackend {
         endpoints: Arc<FhirServiceEndpoints>,
         /// eCQM reporting interval for this cds-server instance (see `CDS_MEASUREMENT_PERIOD_*`).
         measurement_period: Option<crate::measurement_period::MeasurementPeriod>,
-        /// SMART `fhirAuthorization` policy (require token, `fhirServer` allowlist).
-        fhir_access_policy: FhirAccessPolicy,
+        /// Expected `fhirServer` (`CDS_FHIR_SERVER`).
+        fhir_server: String,
         /// KR `libraryVersion` pinning policy.
         library_version_policy: LibraryVersionPolicy,
+        invoke_budget: std::time::Duration,
+        record_ledger: bool,
     },
 }
 
@@ -73,6 +75,13 @@ pub struct SidecarEvalService {
     targets: EvalTargets,
     plan_definition_id: Option<String>,
     plan_definition_url: Option<String>,
+    plan_definition_version: Option<String>,
+    fhir_scopes: Vec<String>,
+    catalog_version: String,
+    library_version: Option<String>,
+    tenant_id: String,
+    fhir_server: String,
+    ledger: Arc<crate::invocation_ledger::InvocationLedger>,
     feedback_store: Option<Arc<FeedbackStore>>,
 }
 
@@ -81,7 +90,24 @@ impl SidecarEvalService {
         entry: &ManifestService,
         backend: CdsEvalBackend,
         feedback_store: Option<Arc<FeedbackStore>>,
+        catalog_version: String,
+        tenant_id: String,
+        fhir_server: String,
+        ledger: Arc<crate::invocation_ledger::InvocationLedger>,
     ) -> Self {
+        let mut extension = std::collections::HashMap::new();
+        if !entry.fhir_scopes.is_empty() {
+            extension.insert(
+                crate::canonicals::CDS_FHIR_SCOPES_EXTENSION.to_string(),
+                serde_json::json!(entry.fhir_scopes),
+            );
+        }
+        if let Some(ref policy) = entry.failure_policy {
+            extension.insert(
+                crate::canonicals::CDS_FAILURE_POLICY_EXTENSION.to_string(),
+                serde_json::json!(policy),
+            );
+        }
         let definition = CdsService {
             hook: entry.hook.clone(),
             title: entry.title.clone(),
@@ -90,7 +116,11 @@ impl SidecarEvalService {
             prefetch: entry.prefetch.clone(),
             usage_requirements: entry.usage_requirements.clone(),
             version: entry.cds_hooks_version.clone(),
-            extension: None,
+            extension: if extension.is_empty() {
+                None
+            } else {
+                Some(extension)
+            },
         };
         Self {
             definition,
@@ -98,7 +128,27 @@ impl SidecarEvalService {
             targets: entry.eval_targets(),
             plan_definition_id: entry.plan_definition_id.clone(),
             plan_definition_url: entry.plan_definition_url.clone(),
+            plan_definition_version: entry.plan_definition_version.clone(),
+            fhir_scopes: entry.fhir_scopes.clone(),
+            catalog_version,
+            library_version: entry.library_version.clone(),
+            tenant_id,
+            fhir_server,
+            ledger,
             feedback_store,
+        }
+    }
+
+    fn pinned_plan_definition(&self) -> String {
+        match (
+            self.plan_definition_url.as_deref(),
+            self.plan_definition_version.as_deref(),
+        ) {
+            (Some(url), Some(ver)) if !url.is_empty() && !ver.is_empty() => {
+                format!("{url}|{ver}")
+            }
+            (Some(url), _) if !url.is_empty() => url.to_string(),
+            _ => format!("urn:atrius:cds-service:{}", self.definition.id),
         }
     }
 }
@@ -107,6 +157,9 @@ impl SidecarEvalService {
 pub trait CdsInvocation: Send + Sync {
     fn definition(&self) -> CdsService;
     async fn invoke(&self, request: &CdsRequest) -> Result<CdsResponse, CdsHooksError>;
+    async fn invoke_unrecorded(&self, request: &CdsRequest) -> Result<CdsResponse, CdsHooksError> {
+        self.invoke(request).await
+    }
     async fn feedback(&self, _feedback: &AtriusFeedbackRequest) -> Result<(), CdsHooksError> {
         Err(CdsHooksError::BadGateway(
             "CDS_FEEDBACK_FHIR_BASE_URL is not set".into(),
@@ -121,7 +174,11 @@ impl CdsInvocation for SidecarEvalService {
     }
 
     async fn invoke(&self, request: &CdsRequest) -> Result<CdsResponse, CdsHooksError> {
-        self.invoke_clinical(request).await
+        self.invoke_clinical(request, true).await
+    }
+
+    async fn invoke_unrecorded(&self, request: &CdsRequest) -> Result<CdsResponse, CdsHooksError> {
+        self.invoke_clinical(request, false).await
     }
 
     async fn feedback(&self, feedback: &AtriusFeedbackRequest) -> Result<(), CdsHooksError> {
@@ -130,28 +187,32 @@ impl CdsInvocation for SidecarEvalService {
                 "CDS_FEEDBACK_FHIR_BASE_URL is not set".into(),
             ));
         };
-        store
-            .record(
-                &self.definition.id,
-                self.plan_definition_url.as_deref(),
-                feedback,
-            )
-            .await
+        store.record(&self.definition.id, feedback).await
     }
 }
 
 impl SidecarEvalService {
-    async fn invoke_clinical(&self, request: &CdsRequest) -> Result<CdsResponse, CdsHooksError> {
+    async fn invoke_clinical(
+        &self,
+        request: &CdsRequest,
+        record_cards: bool,
+    ) -> Result<CdsResponse, CdsHooksError> {
         let hook_ctx = parse_invoke_hook_context(request)?;
 
         let started = Instant::now();
 
         match &self.backend {
             CdsEvalBackend::Demo => {
-                let response = CdsResponse::with_cards(demo_card_for_patient(
-                    &hook_ctx.patient_id,
-                    &request.hook_instance,
-                ));
+                let _ = resolve_clinical_fhir_access(
+                    request,
+                    &self.fhir_server,
+                    &self.fhir_server,
+                    &self.fhir_scopes,
+                    Some(hook_ctx.patient_id.as_str()),
+                )?;
+                let mut cards = demo_card_for_patient(&hook_ctx.patient_id, &request.hook_instance);
+                self.finalize_cards(request, &mut cards, record_cards);
+                let response = CdsResponse::with_cards(cards);
                 log_invoke_completed(
                     &self.definition.id,
                     "demo",
@@ -167,9 +228,12 @@ impl SidecarEvalService {
                 client,
                 endpoints,
                 measurement_period,
-                fhir_access_policy,
+                fhir_server,
                 library_version_policy,
+                invoke_budget,
+                record_ledger,
             } => {
+                let _ = record_ledger;
                 ensure_invoke_library_version(
                     &self.targets.library_id,
                     &self.targets.library_version,
@@ -179,9 +243,11 @@ impl SidecarEvalService {
                 let clinical_access = resolve_clinical_fhir_access(
                     request,
                     &endpoints.hfs_base_url,
-                    fhir_access_policy,
+                    fhir_server,
+                    &self.fhir_scopes,
                     Some(hook_ctx.patient_id.as_str()),
                 )?;
+                let invoke_budget = *invoke_budget;
 
                 let use_apply = self
                     .plan_definition_id
@@ -203,7 +269,11 @@ impl SidecarEvalService {
                         b = b.plan_definition_id(id.clone());
                     }
                     if let Some(ref url) = self.plan_definition_url {
-                        b = b.plan_definition_url(url.clone());
+                        let pinned = match self.plan_definition_version.as_deref() {
+                            Some(ver) if !ver.is_empty() => format!("{url}|{ver}"),
+                            _ => url.clone(),
+                        };
+                        b = b.plan_definition_url(pinned);
                     }
                     if let Some(prefetch) = merge_draft_orders_into_prefetch(
                         &request.context,
@@ -211,9 +281,7 @@ impl SidecarEvalService {
                     ) {
                         b = b.prefetch(prefetch);
                     }
-                    if let Some(auth) = clinical_access.fhir_authorization.clone() {
-                        b = b.fhir_authorization(auth);
-                    }
+                    b = b.fhir_authorization(clinical_access.fhir_authorization.clone());
                     if let Some(params) = resolve_measurement_period_parameters(
                         &hook_ctx.measurement_period,
                         &request.extension,
@@ -231,18 +299,48 @@ impl SidecarEvalService {
 
                     debug!(
                         service_id = %self.definition.id,
+                        hook_instance = %request.hook_instance,
                         plan_definition_id = ?req.plan_definition_id,
                         plan_definition_url = ?req.plan_definition_url,
-                        patient_id = %req.patient_id,
                         "cds-server invoking PlanDefinition/$apply via sidecar"
                     );
 
                     let apply_started = std::time::Instant::now();
-                    let resp = client.apply_plan_definition(req).await;
+                    let resp =
+                        tokio::time::timeout(invoke_budget, client.apply_plan_definition(req))
+                            .await
+                            .map_err(|_| {
+                                CdsHooksError::GatewayTimeout("CDS invoke budget exceeded".into())
+                            })?;
                     let apply_ms = apply_started.elapsed().as_millis() as u64;
 
                     match resp {
                         Ok(resp) => {
+                            if let Some(issues) =
+                                request_group_cards::apply_error_issues(resp.request_group_value())
+                            {
+                                return Err(CdsHooksError::BadGateway(format!(
+                                    "PlanDefinition $apply failed: {issues:?}"
+                                )));
+                            }
+                            for issue in request_group_cards::apply_warning_issues(
+                                resp.request_group_value(),
+                            ) {
+                                tracing::warn!(
+                                    service_id = %self.definition.id,
+                                    hook_instance = %request.hook_instance,
+                                    issue = %issue,
+                                    "cds-server $apply warning"
+                                );
+                            }
+                            if let Some(expected) = self.plan_definition_version.as_deref() {
+                                let got = resp.plan_definition_version.as_deref().unwrap_or("");
+                                if got != expected {
+                                    return Err(CdsHooksError::BadGateway(format!(
+                                        "sidecar PlanDefinition version `{got}` does not match pin `{expected}`"
+                                    )));
+                                }
+                            }
                             log_invoke_completed(
                                 &self.definition.id,
                                 "apply",
@@ -257,11 +355,12 @@ impl SidecarEvalService {
                                 .title
                                 .as_deref()
                                 .unwrap_or(&self.definition.id);
-                            let cards = cards_from_request_group(
+                            let mut cards = cards_from_request_group(
                                 &self.definition.id,
                                 title,
                                 resp.request_group_value(),
                             );
+                            self.finalize_cards(request, &mut cards, record_cards);
                             let mut response = CdsResponse::with_cards(cards);
                             let mut ext = std::collections::HashMap::new();
                             // Ship the $apply CarePlan so clients can persist a proposed
@@ -322,9 +421,7 @@ impl SidecarEvalService {
                     ) {
                         b = b.prefetch(prefetch);
                     }
-                    if let Some(auth) = clinical_access.fhir_authorization.clone() {
-                        b = b.fhir_authorization(auth);
-                    }
+                    b = b.fhir_authorization(clinical_access.fhir_authorization.clone());
                     if let Some(params) = resolve_measurement_period_parameters(
                         &hook_ctx.measurement_period,
                         &request.extension,
@@ -339,14 +436,18 @@ impl SidecarEvalService {
 
                     debug!(
                         service_id = %self.definition.id,
+                        hook_instance = %request.hook_instance,
                         hfs_base_url = %endpoints.hfs_base_url,
                         hts_base_url = %endpoints.hts_base_url,
                         library_base_url = ?endpoints.library_base_url.as_deref(),
-                        patient_id = ?req.patient_id,
                         "cds-server invoking clinical reasoning sidecar (legacy evaluate/expression)"
                     );
 
-                    let resp = client.evaluate_expression(req).await;
+                    let resp = tokio::time::timeout(invoke_budget, client.evaluate_expression(req))
+                        .await
+                        .map_err(|_| {
+                            CdsHooksError::GatewayTimeout("CDS invoke budget exceeded".into())
+                        })?;
 
                     match resp {
                         Ok(resp) => {
@@ -359,10 +460,11 @@ impl SidecarEvalService {
                                 "ok",
                                 None,
                             );
-                            let cards = cards_from_normalized(
+                            let mut cards = cards_from_normalized(
                                 &self.targets.expression,
                                 resp.normalized_result(),
                             );
+                            self.finalize_cards(request, &mut cards, record_cards);
                             Ok(CdsResponse::with_cards(cards))
                         }
                         Err(e) => {
@@ -382,6 +484,108 @@ impl SidecarEvalService {
                 }
             }
         }
+    }
+}
+
+impl SidecarEvalService {
+    fn finalize_cards(
+        &self,
+        request: &CdsRequest,
+        cards: &mut [helios_cds_hooks::Card],
+        record_cards: bool,
+    ) {
+        let digest = if self.definition.hook == "order-sign" {
+            request
+                .context
+                .get("draftOrders")
+                .map(crate::draft_orders_digest::draft_orders_digest)
+        } else {
+            None
+        };
+        let record = record_cards
+            && !matches!(
+                &self.backend,
+                CdsEvalBackend::Sidecar {
+                    record_ledger: false,
+                    ..
+                }
+            );
+        let encounter_id = request
+            .context
+            .get("encounterId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let user_id = request
+            .context
+            .get("userId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let patient_id = request
+            .context
+            .get("patientId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        for card in cards.iter_mut() {
+            crate::card_identity::stamp_card_identity(card, &self.definition.id);
+            if let Some(ref d) = digest {
+                crate::card_identity::stamp_draft_orders_digest(card, d);
+            }
+            crate::card_identity::stamp_provenance(
+                card,
+                &self.catalog_version,
+                &self.pinned_plan_definition(),
+                self.library_version.as_deref(),
+            );
+            if record {
+                self.record_card(
+                    request,
+                    card,
+                    &patient_id,
+                    encounter_id.clone(),
+                    &user_id,
+                    digest.clone(),
+                );
+            }
+        }
+    }
+
+    fn record_card(
+        &self,
+        request: &CdsRequest,
+        card: &helios_cds_hooks::Card,
+        patient_id: &str,
+        encounter_id: Option<String>,
+        user_id: &str,
+        digest: Option<String>,
+    ) {
+        let Some(uuid) = card.uuid.clone() else {
+            return;
+        };
+        let mut entry = crate::invocation_ledger::LedgerEntry::new(
+            self.tenant_id.clone(),
+            self.definition.id.clone(),
+            request.hook_instance.clone(),
+            patient_id.to_string(),
+            encounter_id,
+            user_id.to_string(),
+            self.pinned_plan_definition(),
+            crate::card_identity::plan_action_id(card)
+                .unwrap_or_else(|| self.definition.id.clone()),
+        );
+        if let Some(suggestions) = card.suggestions.as_ref() {
+            for suggestion in suggestions {
+                if let (Some(sid), Some(action)) = (
+                    suggestion.uuid.clone(),
+                    crate::card_identity::suggestion_plan_action_id(suggestion),
+                ) {
+                    entry.suggestions.insert(sid, action);
+                }
+            }
+        }
+        entry.draft_orders_digest = digest;
+        self.ledger.record(uuid, entry);
     }
 }
 
@@ -517,6 +721,26 @@ pub fn registry_from_manifest(
     backend: CdsEvalBackend,
     feedback_store: Option<Arc<FeedbackStore>>,
 ) -> ServiceRegistry {
+    registry_from_manifest_with(
+        manifest,
+        backend,
+        feedback_store,
+        "demo".into(),
+        "test-tenant".into(),
+        "http://127.0.0.1:8082".into(),
+        Arc::new(crate::invocation_ledger::InvocationLedger::new()),
+    )
+}
+
+pub fn registry_from_manifest_with(
+    manifest: &crate::kr_manifest::CdsServicesManifestFile,
+    backend: CdsEvalBackend,
+    feedback_store: Option<Arc<FeedbackStore>>,
+    catalog_version: String,
+    tenant_id: String,
+    fhir_server: String,
+    ledger: Arc<crate::invocation_ledger::InvocationLedger>,
+) -> ServiceRegistry {
     let services: Vec<Arc<dyn CdsInvocation>> = manifest
         .services
         .iter()
@@ -525,6 +749,10 @@ pub fn registry_from_manifest(
                 entry,
                 backend.clone(),
                 feedback_store.clone(),
+                catalog_version.clone(),
+                tenant_id.clone(),
+                fhir_server.clone(),
+                ledger.clone(),
             )) as Arc<dyn CdsInvocation>
         })
         .collect();

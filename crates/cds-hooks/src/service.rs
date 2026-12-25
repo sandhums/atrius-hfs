@@ -87,6 +87,34 @@ pub enum CdsHooksError {
     /// An internal error occurred while processing the request.
     #[error("internal error: {0}")]
     InternalError(String),
+
+    /// Missing or invalid caller credentials (HTTP 401).
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    /// Caller is authenticated but not allowed (HTTP 403).
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    /// The requested card or service is unknown (HTTP 404).
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// Feedback does not match the invocation that issued the card (HTTP 409).
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    /// The evaluation budget ran out (HTTP 504).
+    #[error("gateway timeout: {0}")]
+    GatewayTimeout(String),
+
+    /// A dependency is temporarily unavailable (HTTP 503).
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
+
+    /// The request is well-formed but cannot be applied (HTTP 422).
+    #[error("unprocessable: {0}")]
+    Unprocessable(String),
 }
 
 impl From<serde_json::Error> for CdsHooksError {
@@ -103,6 +131,13 @@ impl CdsHooksError {
             CdsHooksError::InvalidContext(_) => 400,
             CdsHooksError::BadGateway(_) => 502,
             CdsHooksError::InternalError(_) => 500,
+            CdsHooksError::Unauthorized(_) => 401,
+            CdsHooksError::Forbidden(_) => 403,
+            CdsHooksError::NotFound(_) => 404,
+            CdsHooksError::Conflict(_) => 409,
+            CdsHooksError::GatewayTimeout(_) => 504,
+            CdsHooksError::ServiceUnavailable(_) => 503,
+            CdsHooksError::Unprocessable(_) => 422,
         }
     }
 }

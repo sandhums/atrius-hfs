@@ -23,6 +23,7 @@ use self::persist::{FhirPersister, persist_result_json};
 pub mod catalog;
 pub mod cohort;
 pub mod handlers;
+pub mod http;
 pub mod persist;
 
 /// Shared analytics façade (catalog always present; sidecar engine optional in demo mode).

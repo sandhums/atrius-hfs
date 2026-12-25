@@ -122,6 +122,8 @@ scripts/validate-manifest-kr-pins.sh
 data/clinical-reasoning/
 ```
 
+**Helios crate change to re-apply after a merge:** `crates/cds-hooks/src/models.rs` `Suggestion` carries `extension: Option<HashMap<String, serde_json::Value>>`, serialized like `Card.extension`. Cards and suggestions put the plan action id in `extension["https://atrius.in/fhir/cds-hooks/extension/plan-action-id"]`. Keep this field on conflict; Helios `main` does not have it.
+
 **Do not commit:** `org/opencds/**/*.class` (JVM bytecode belongs in the sidecar JAR, not git).
 
 **Do not resurrect:** `crates/fhir-validation/`, `crates/fhir-validation-gen/`, `crates/fhir-validation-types/`, `crates/rest/src/profile_validation.rs`. Those trees are gone.

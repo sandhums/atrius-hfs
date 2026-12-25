@@ -18,7 +18,15 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-cms165-cds",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-cms165-cds"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-cms165-cds",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Encounter.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/Procedure.rs"
+      ]
     },
     {
       "id": "atrius-critical-labs",
@@ -35,7 +43,12 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-critical-labs",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-critical-labs"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-critical-labs",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Observation.rs",
+        "user/Patient.rs"
+      ]
     },
     {
       "id": "atrius-ddi-check",
@@ -52,7 +65,14 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-ddi-check",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-ddi-check"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-ddi-check",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Medication.rs",
+        "user/MedicationRequest.rs",
+        "user/Patient.rs"
+      ],
+      "failurePolicy": "acknowledge"
     },
     {
       "id": "atrius-discharge-readiness",
@@ -72,7 +92,15 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-discharge-readiness",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-discharge-readiness"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-discharge-readiness",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Encounter.rs",
+        "user/MedicationRequest.rs",
+        "user/Patient.rs",
+        "user/QuestionnaireResponse.rs",
+        "user/Task.rs"
+      ]
     },
     {
       "id": "atrius-imaging-appropriateness",
@@ -90,7 +118,13 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-imaging-appropriateness",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-imaging-appropriateness"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-imaging-appropriateness",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Patient.rs",
+        "user/ServiceRequest.rs"
+      ]
     },
     {
       "id": "atrius-ot-prophylaxis",
@@ -108,7 +142,13 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-ot-prophylaxis",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-ot-prophylaxis"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-ot-prophylaxis",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Encounter.rs",
+        "user/MedicationRequest.rs",
+        "user/Patient.rs"
+      ]
     },
     {
       "id": "atrius-preventive-care",
@@ -127,7 +167,14 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-preventive-care",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-preventive-care"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-preventive-care",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Immunization.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/Procedure.rs"
+      ]
     },
     {
       "id": "atrius-renal-dosing",
@@ -145,7 +192,15 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-renal-dosing",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-renal-dosing"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-renal-dosing",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Medication.rs",
+        "user/MedicationRequest.rs",
+        "user/Observation.rs",
+        "user/Patient.rs"
+      ],
+      "failurePolicy": "acknowledge"
     },
     {
       "id": "atrius-vte-prophylaxis",
@@ -164,7 +219,15 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-vte-prophylaxis",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-vte-prophylaxis"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-vte-prophylaxis",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Encounter.rs",
+        "user/MedicationRequest.rs",
+        "user/Patient.rs",
+        "user/Procedure.rs"
+      ]
     },
     {
       "id": "er-acute-breathlessness-pathway",
@@ -186,7 +249,17 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "er-acute-breathlessness-pathway",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/er-acute-breathlessness-pathway"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/er-acute-breathlessness-pathway",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Encounter.rs",
+        "user/MedicationRequest.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/QuestionnaireResponse.rs",
+        "user/ServiceRequest.rs"
+      ]
     },
     {
       "id": "er-chest-pain-pathway",
@@ -210,7 +283,19 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "er-chest-pain-pathway",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/er-chest-pain-pathway"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/er-chest-pain-pathway",
+      "planDefinitionVersion": "0.4.2",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/DiagnosticReport.rs",
+        "user/Encounter.rs",
+        "user/MedicationAdministration.rs",
+        "user/MedicationRequest.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/QuestionnaireResponse.rs",
+        "user/ServiceRequest.rs"
+      ]
     },
     {
       "id": "hf-admission-protocol",
@@ -231,7 +316,16 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "hf-admission-protocol",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/hf-admission-protocol"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/hf-admission-protocol",
+      "planDefinitionVersion": "0.2.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Encounter.rs",
+        "user/MedicationRequest.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/QuestionnaireResponse.rs"
+      ]
     },
     {
       "id": "sepsis-bundle",
@@ -250,7 +344,14 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "sepsis-bundle",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/sepsis-bundle"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/sepsis-bundle",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Encounter.rs",
+        "user/Observation.rs",
+        "user/Patient.rs"
+      ]
     },
     {
       "id": "surgical-safety-checklist-rule",
@@ -268,7 +369,13 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "surgical-safety-checklist-rule",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/surgical-safety-checklist-rule"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/surgical-safety-checklist-rule",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Encounter.rs",
+        "user/Patient.rs",
+        "user/QuestionnaireResponse.rs"
+      ]
     }
   ]
 }

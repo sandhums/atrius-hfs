@@ -7,12 +7,13 @@
 //!   (draft `ServiceRequest` / `MedicationRequest` / `Task` …) becomes one [`Card`].
 //! - Each resource-backed child action becomes a [`Suggestion`] with a single
 //!   `create` [`Action`] carrying the resolved resource.
-//! - `Card.uuid` / `Suggestion.uuid` are the RequestGroup action ids, so clients and
-//!   feedback correlate deterministically with PlanDefinition action ids.
+//! - `Card.uuid` / `Suggestion.uuid` start as the RequestGroup action ids; the invoke
+//!   path then replaces them with per-invocation UUIDs and stores the action id in
+//!   the plan-action-id extension.
 //! - FHIR `action.selectionBehavior` maps onto the card `selectionBehavior`
 //!   (`at-most-one`/`exactly-one` → `at-most-one`, everything else → `any`).
-//! - FHIR `action.priority` escalates the card indicator (`stat` → critical,
-//!   `urgent`/`asap` → warning); `$apply` OperationOutcome severities escalate too.
+//! - FHIR `action.priority` is the only source of the card indicator (`stat` → critical,
+//!   `urgent`/`asap` → warning). `$apply` OperationOutcome issues never change it.
 //! - `action.documentation` (RelatedArtifact) maps to absolute card [`Link`]s.
 //! - A RequestGroup with no resource-backed actions yields a single informational card.
 
@@ -109,25 +110,37 @@ fn apply_outcome_issues(request_group: &Value) -> Option<&Vec<Value>> {
         })
 }
 
-fn apply_outcome_has_severity(request_group: &Value, severities: &[&str]) -> bool {
-    apply_outcome_issues(request_group).is_some_and(|issues| {
-        issues.iter().any(|issue| {
+/// `$apply` OperationOutcome `error`/`fatal` issues, if any.
+pub fn apply_error_issues(request_group: &Value) -> Option<Vec<Value>> {
+    let issues = apply_outcome_issues(request_group)?;
+    let errors: Vec<Value> = issues
+        .iter()
+        .filter(|issue| {
             issue
                 .get("severity")
                 .and_then(|s| s.as_str())
-                .is_some_and(|s| severities.contains(&s))
+                .is_some_and(|s| s == "error" || s == "fatal")
         })
-    })
+        .cloned()
+        .collect();
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors)
+    }
 }
 
-fn base_indicator(request_group: &Value) -> Indicator {
-    if apply_outcome_has_severity(request_group, &["error", "fatal"]) {
-        return Indicator::Critical;
-    }
-    if apply_outcome_has_severity(request_group, &["warning"]) {
-        return Indicator::Warning;
-    }
-    Indicator::Info
+/// `$apply` OperationOutcome `warning` issues (logged; they do not change indicators).
+pub fn apply_warning_issues(request_group: &Value) -> Vec<Value> {
+    apply_outcome_issues(request_group)
+        .map(|issues| {
+            issues
+                .iter()
+                .filter(|issue| issue.get("severity").and_then(|s| s.as_str()) == Some("warning"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -238,6 +251,7 @@ fn suggestion_from_leaf(action: &Value, resource: &Value) -> Suggestion {
             resource_id: None,
         }]),
         action_selection_behavior: None,
+        extension: None,
     }
 }
 
@@ -257,9 +271,8 @@ fn card_from_group(
     meta: &GroupMeta<'_>,
     leaves: &[&Value],
     fallback_title: &str,
-    base: Indicator,
 ) -> Card {
-    let mut indicator = max_indicator(base, indicator_for_priority(meta.priority));
+    let mut indicator = indicator_for_priority(meta.priority);
     let mut links: Vec<Link> = Vec::new();
     let mut suggestions: Vec<Suggestion> = Vec::new();
 
@@ -313,7 +326,6 @@ fn collect_cards(
     parent: &GroupMeta<'_>,
     children: &[Value],
     fallback_title: &str,
-    base: Indicator,
     out: &mut Vec<Card>,
 ) {
     let leaves: Vec<&Value> = children
@@ -322,7 +334,7 @@ fn collect_cards(
         .collect();
 
     if !leaves.is_empty() {
-        let card = card_from_group(request_group, parent, &leaves, fallback_title, base);
+        let card = card_from_group(request_group, parent, &leaves, fallback_title);
         if card
             .suggestions
             .as_ref()
@@ -345,11 +357,12 @@ fn collect_cards(
             priority: str_field(child, "priority"),
             action: Some(child),
         };
-        collect_cards(request_group, &meta, nested, fallback_title, base, out);
+        collect_cards(request_group, &meta, nested, fallback_title, out);
     }
 }
 
-fn fallback_card(request_group: &Value, service_title: &str, base: Indicator) -> Card {
+fn fallback_card(request_group: &Value, service_title: &str) -> Card {
+    let indicator = indicator_for_priority(str_field(request_group, "priority"));
     let status = request_group
         .get("status")
         .and_then(|s| s.as_str())
@@ -384,7 +397,7 @@ fn fallback_card(request_group: &Value, service_title: &str, base: Indicator) ->
         uuid: str_field(request_group, "id").map(str::to_string),
         summary: truncate_summary(&summary),
         detail: detail.filter(|d| !d.is_empty()),
-        indicator: base,
+        indicator,
         source: source(),
         suggestions: None,
         selection_behavior: None,
@@ -400,7 +413,6 @@ pub fn cards_from_request_group(
     service_title: &str,
     request_group: &Value,
 ) -> Vec<Card> {
-    let base = base_indicator(request_group);
     let root_children = request_group
         .get("action")
         .and_then(|a| a.as_array())
@@ -422,7 +434,6 @@ pub fn cards_from_request_group(
         &root_meta,
         root_children,
         service_title,
-        base,
         &mut cards,
     );
 
@@ -433,7 +444,7 @@ pub fn cards_from_request_group(
         if root_children.is_empty() && apply_outcome_issues(request_group).is_none() {
             return Vec::new();
         }
-        return vec![fallback_card(request_group, service_title, base)];
+        return vec![fallback_card(request_group, service_title)];
     }
     cards
 }
@@ -502,6 +513,7 @@ mod tests {
 
         let card = &cards[0];
         assert_eq!(card.uuid.as_deref(), Some("branch-acs"));
+        // Invoke stamps a fresh UUID; mapping still starts from the action id.
         assert!(card.summary.contains("Acute coronary syndrome"));
         assert_eq!(card.selection_behavior, Some(SelectionBehavior::Any));
 
@@ -676,14 +688,9 @@ mod tests {
             }],
             "action": []
         });
+        assert!(apply_error_issues(&rg).is_some());
         let cards = cards_from_request_group("svc", "Fallback", &rg);
-        assert_eq!(cards[0].indicator, Indicator::Critical);
-        assert!(
-            cards[0]
-                .detail
-                .as_ref()
-                .is_some_and(|d| d.contains("Could not resolve"))
-        );
+        assert_eq!(cards[0].indicator, Indicator::Info);
     }
 
     #[test]
@@ -705,8 +712,9 @@ mod tests {
             }],
             "action": []
         });
+        assert_eq!(apply_warning_issues(&rg).len(), 1);
         let cards = cards_from_request_group("svc", "Fallback", &rg);
-        assert_eq!(cards[0].indicator, Indicator::Warning);
+        assert_eq!(cards[0].indicator, Indicator::Info);
     }
 
     #[test]

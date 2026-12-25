@@ -26,9 +26,11 @@
 #   CDS_SERVER_URL=http://127.0.0.1:8095 CLINICAL_HFS_URL=http://127.0.0.1:8082 ./scripts/cds-atrius-services-smoke.sh
 #
 # Auth (when clinical HFS has HFS_AUTH_ENABLED=true):
-#   Sources cds-smoke-auth.sh — client_credentials against Keycloak, then seeds
-#   Patients with Bearer + X-Tenant-ID and injects fhirAuthorization on invoke.
+#   Sources cds-smoke-auth.sh — seeds Patients with a service token, signs a
+#   BFF-style ES384 JWT for cds-server, and sends an exchanged fhirAuthorization.
 #   CDS_SMOKE_SKIP_AUTH=1 to skip (auth-disabled HFS only).
+# After a JVM warm-up this script prints $apply p99 (duration_ms) so
+# CDS_INVOKE_BUDGET_MS can be set to 2x that value.
 #
 # Per-service wrappers: cds-atrius-vte-prophylaxis-smoke.sh,
 # cds-atrius-ot-prophylaxis-smoke.sh, cds-atrius-discharge-readiness-smoke.sh
@@ -45,6 +47,7 @@ cds="${CDS%/}"
 clinical="${CLINICAL%/}"
 PASS=0
 FAIL=0
+APPLY_DURATIONS=()
 
 cds_smoke_auth_init || {
   echo "FATAL: could not obtain clinical HFS OAuth token (set CDS_SMOKE_* or CDS_SMOKE_SKIP_AUTH=1)" >&2
@@ -59,7 +62,12 @@ cds_smoke_preflight_search || {
 # ObservationVitalSigns retrieves (sepsis SIRS) silently empty. Clear at smoke start;
 # sidecar ≥ current also refuses to cache empty expands.
 SIDECAR_URL="${SIDECAR_URL:-http://127.0.0.1:8088}"
-if curl -sS -o /dev/null -w '%{http_code}' -X POST "${SIDECAR_URL%/}/v1/admin/cache/libraries/clear" | grep -qE '200|204'; then
+SIDECAR_ADMIN_TOKEN="${SIDECAR_ADMIN_TOKEN:-}"
+sidecar_clear_hdr=()
+if [[ -n "$SIDECAR_ADMIN_TOKEN" ]]; then
+  sidecar_clear_hdr=(-H "Authorization: Bearer ${SIDECAR_ADMIN_TOKEN}")
+fi
+if curl -sS -o /dev/null -w '%{http_code}' -X POST "${sidecar_clear_hdr[@]}" "${SIDECAR_URL%/}/v1/admin/cache/libraries/clear" | grep -qE '200|204'; then
   echo "cds-smoke: cleared sidecar library/expand caches" >&2
 fi
 
@@ -80,8 +88,9 @@ patient() {
 seed_patient() { # id [birthDate]
   local code
   local -a auth=()
-  if [[ -n "${CDS_SMOKE_ACCESS_TOKEN:-}" ]]; then
-    auth=(-H "Authorization: Bearer ${CDS_SMOKE_ACCESS_TOKEN}" -H "X-Tenant-ID: ${CDS_SMOKE_TENANT_ID}")
+  local tok="${CDS_SMOKE_SEED_TOKEN:-${CDS_SMOKE_ACCESS_TOKEN:-}}"
+  if [[ -n "$tok" ]]; then
+    auth=(-H "Authorization: Bearer ${tok}")
   fi
   code="$(patient "$1" "${2:-1960-01-01}" | curl -sS -o /dev/null -w '%{http_code}' \
     -X PUT -H 'Content-Type: application/fhir+json' "${auth[@]}" --data-binary @- "$clinical/Patient/$1")"
@@ -136,14 +145,34 @@ med_request() { # sct display status patient
   }'
 }
 
+cds_auth_header() { # exact endpoint URL
+  local aud="$1"
+  if [[ "${CDS_SMOKE_SKIP_AUTH:-0}" == "1" ]]; then
+    return 0
+  fi
+  local jwt
+  jwt="$(cds_smoke_sign_jwt "$aud")" || return 1
+  printf 'Authorization: Bearer %s' "$jwt"
+}
+
 invoke() { # service payload
-  local svc="$1" payload="$2" tmp code
+  local svc="$1" payload="$2" tmp code start end dur
   tmp="$(mktemp)"
   payload="$(printf '%s' "$payload" | cds_smoke_inject_fhir_auth)"
+  local -a hdr=(-H 'Content-Type: application/json')
+  local auth_hdr
+  auth_hdr="$(cds_auth_header "$cds/cds-services/$svc")" || return 1
+  if [[ -n "$auth_hdr" ]]; then
+    hdr+=(-H "$auth_hdr")
+  fi
+  start="$(python3 -c 'import time; print(int(time.time()*1000))')"
   code="$(curl -sS -o "$tmp" -w '%{http_code}' -X POST "$cds/cds-services/$svc" \
-    -H 'Content-Type: application/json' -d "$payload")"
+    "${hdr[@]}" -d "$payload")"
+  end="$(python3 -c 'import time; print(int(time.time()*1000))')"
+  dur=$((end - start))
+  APPLY_DURATIONS+=("$dur")
   if [[ "$code" != "200" ]]; then
-    echo "  HTTP $code from $svc:" >&2
+    echo "  HTTP $code from $svc (${dur} ms):" >&2
     cat "$tmp" >&2
     rm -f "$tmp"
     return 1
@@ -422,5 +451,18 @@ resp="$(invoke atrius-discharge-readiness "$(mk_dcr '[]')")"
 check "discharge-readiness: no blockers is silent" '.cards | length == 0' "$resp"
 
 echo
+if [[ "${#APPLY_DURATIONS[@]}" -gt 0 ]]; then
+  p99="$(printf '%s\n' "${APPLY_DURATIONS[@]}" | python3 -c '
+import sys
+vals = sorted(int(x) for x in sys.stdin if x.strip())
+if not vals:
+    print(0)
+    raise SystemExit
+idx = min(len(vals) - 1, max(0, int(round(0.99 * (len(vals) - 1)))))
+print(vals[idx])
+')"
+  echo "\$apply duration_ms samples=${#APPLY_DURATIONS[@]} p99=${p99}"
+  echo "Set CDS_INVOKE_BUDGET_MS to 2x this p99 after a JVM warm-up (placeholder until then: 240000)."
+fi
 echo "Atrius CDS services smoke: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

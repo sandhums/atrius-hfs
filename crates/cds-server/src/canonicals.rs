@@ -36,6 +36,15 @@ pub const CQL_COHORT_IDENTIFIER_SYSTEM: &str = "https://atrius.in/fhir/identifie
 pub const CARE_PLAN_EXTENSION_KEY: &str = "https://atrius.in/fhir/cds-hooks/extension/care-plan";
 pub const APPLY_TIMING_EXTENSION_KEY: &str =
     "https://atrius.in/fhir/cds-hooks/extension/cds-apply-timing";
+pub const CDS_PLAN_ACTION_ID_EXTENSION: &str =
+    "https://atrius.in/fhir/cds-hooks/extension/plan-action-id";
+pub const CDS_DRAFT_ORDERS_DIGEST_EXTENSION: &str =
+    "https://atrius.in/fhir/cds-hooks/extension/draft-orders-digest";
+pub const CDS_PROVENANCE_EXTENSION: &str = "https://atrius.in/fhir/cds-hooks/extension/provenance";
+pub const CDS_FHIR_SCOPES_EXTENSION: &str =
+    "https://atrius.in/fhir/cds-hooks/extension/fhir-scopes";
+pub const CDS_FAILURE_POLICY_EXTENSION: &str =
+    "https://atrius.in/fhir/cds-hooks/extension/failure-policy";
 
 pub const IG_CANONICALS: &[&str] = &[
     ATRIUS_IN_GROUP_PROFILE,

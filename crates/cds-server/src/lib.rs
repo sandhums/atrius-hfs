@@ -9,30 +9,36 @@
 //! 2. **Invocation** — `POST /cds-services/{id}` maps hook context →
 //!    [`clinical_reasoning::EvaluateExpressionRequest`] → sidecar evaluate / `$apply` → CDS [`Card`]s.
 //!
-//! 3. **Analytics** — `POST /v1/measure/evaluate` (sidecar `$evaluate-measure` + MeasureReport
-//!    persist), `POST /v1/cohorts` (CQL expression → `Group`), `POST /v1/nl-views`
-//!    (catalog-grounded ViewDefinition / SQLQuery suggestion; never executes).
+//! Analytics (`/v1/measure/evaluate`, `/v1/cohorts`, `/v1/nl-views`) live in the `cr-analytics` binary.
 //!
 //! See `docs/clinical-reasoning/README.md` in the repo root.
 
 pub mod analytics;
 pub mod apply_context;
 pub mod canonicals;
+pub mod card_identity;
+pub mod catalog;
+pub mod client_jwt;
 pub mod clinical_reasoning;
 pub mod config;
 pub mod cr_error;
+pub mod draft_orders_digest;
 pub mod feedback_store;
 pub mod fhir_authorization;
 pub mod fhir_write_auth;
 pub mod handlers;
 pub mod hook_context;
+pub mod invocation_ledger;
 pub mod invoke_metrics;
+pub mod jwt_middleware;
 pub mod kr_manifest;
 pub mod kr_readiness;
 pub mod library_version;
 pub mod measurement_period;
+pub mod operation_outcome;
 pub mod services;
 pub mod subscription_notifications;
+pub mod test_support;
 
 use std::sync::Arc;
 
@@ -40,27 +46,25 @@ use axum::{
     Router, middleware,
     routing::{get, post},
 };
-use tower_http::cors::CorsLayer;
 
-use crate::kr_readiness::KrReadinessReport;
-use crate::services::ServiceRegistry;
+use crate::catalog::{CatalogHandle, CatalogReloader};
+use crate::client_jwt::SharedJwtVerifier;
 use crate::subscription_notifications::SubscriptionNotifyConfig;
 
-/// Shared Axum state (service registry + optional KR readiness from startup probe).
+/// Shared Axum state.
 #[derive(Clone)]
 pub struct AppState {
-    pub registry: ServiceRegistry,
-    /// `None` in demo mode or when KR validation is disabled.
-    pub kr_readiness: Option<KrReadinessReport>,
+    pub catalog: Arc<CatalogHandle>,
+    pub jwt: SharedJwtVerifier,
+    pub admin_token: Option<String>,
     /// HFS rest-hook → critical-labs pipeline (`POST /internal/cds/fhir-notifications`).
     pub subscription_notify: Option<Arc<SubscriptionNotifyConfig>>,
-    /// Measure / cohort / ViewDefinition suggestion façade.
-    pub analytics: analytics::AnalyticsState,
+    pub reloader: Option<Arc<CatalogReloader>>,
 }
 
 /// Axum router with CDS Hooks routes (state applied; ready for [`axum::serve`]).
-pub fn build_router(state: AppState, enable_cors: bool) -> Router {
-    let mut app = Router::new()
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
         .route("/health", get(handlers::health))
         .route("/ready", get(handlers::ready))
         .route("/cds-services", get(handlers::discovery))
@@ -70,25 +74,12 @@ pub fn build_router(state: AppState, enable_cors: bool) -> Router {
             "/internal/cds/fhir-notifications",
             post(subscription_notifications::receive_fhir_notification),
         )
-        .route(
-            "/v1/measure/evaluate",
-            post(analytics::handlers::evaluate_measure),
-        )
-        .route("/v1/cohorts", post(analytics::handlers::materialize_cohort))
-        .route("/v1/nl-views", post(analytics::handlers::nl_views))
+        .route("/admin/catalog/reload", post(handlers::reload_catalog))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            jwt_middleware::require_client_jwt,
+        ))
         .with_state(state)
         .merge(helios_observability::metrics::router())
-        .layer(middleware::from_fn(helios_observability::middleware::track));
-
-    if enable_cors {
-        use tower_http::cors::Any;
-        app = app.layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        );
-    }
-
-    app
+        .layer(middleware::from_fn(helios_observability::middleware::track))
 }

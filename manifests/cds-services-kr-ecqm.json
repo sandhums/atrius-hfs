@@ -1,6 +1,34 @@
 {
   "services": [
     {
+      "id": "atriuscms165controllinghighbp",
+      "hook": "patient-view",
+      "title": "Atrius CMS165 Controlling High BP",
+      "description": "CDS Hooks service evaluating Initial Population for CDS from Library AtriusCMS165ControllingHighBP at patient-view.",
+      "prefetch": {
+        "patient": "Patient/{{context.patientId}}",
+        "conditions": "Condition?patient={{context.patientId}}",
+        "encounters": "Encounter?patient={{context.patientId}}",
+        "observations": "Observation?patient={{context.patientId}}",
+        "procedures": "Procedure?patient={{context.patientId}}"
+      },
+      "libraryId": "AtriusCMS165ControllingHighBP",
+      "libraryVersion": "1.0.000",
+      "expression": "Initial Population for CDS",
+      "resolveFromFhir": true,
+      "cdsHooksVersion": "1.0",
+      "planDefinitionId": "atrius-cms165-cds",
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-cms165-cds",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Encounter.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/Procedure.rs"
+      ]
+    },
+    {
       "id": "atrius-critical-labs",
       "hook": "patient-view",
       "title": "Critical Lab Value Alerts",
@@ -15,7 +43,12 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-critical-labs",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-critical-labs"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-critical-labs",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Observation.rs",
+        "user/Patient.rs"
+      ]
     },
     {
       "id": "atrius-ddi-check",
@@ -32,7 +65,14 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-ddi-check",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-ddi-check"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-ddi-check",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Medication.rs",
+        "user/MedicationRequest.rs",
+        "user/Patient.rs"
+      ],
+      "failurePolicy": "acknowledge"
     },
     {
       "id": "atrius-imaging-appropriateness",
@@ -50,7 +90,13 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-imaging-appropriateness",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-imaging-appropriateness"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-imaging-appropriateness",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Patient.rs",
+        "user/ServiceRequest.rs"
+      ]
     },
     {
       "id": "atrius-preventive-care",
@@ -69,7 +115,14 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-preventive-care",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-preventive-care"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-preventive-care",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Immunization.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/Procedure.rs"
+      ]
     },
     {
       "id": "atrius-renal-dosing",
@@ -87,27 +140,47 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "atrius-renal-dosing",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-renal-dosing"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atrius-renal-dosing",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Medication.rs",
+        "user/MedicationRequest.rs",
+        "user/Observation.rs",
+        "user/Patient.rs"
+      ],
+      "failurePolicy": "acknowledge"
     },
     {
-      "id": "atriuscms165controllinghighbp",
-      "hook": "patient-view",
-      "title": "Atrius CMS165 Controlling High BP",
-      "description": "CDS Hooks service evaluating Initial Population from Library AtriusCMS165ControllingHighBP at patient-view.",
+      "id": "er-acute-breathlessness-pathway",
+      "hook": "encounter-start",
+      "title": "Emergency Department Acute Breathlessness Pathway",
+      "description": "Person presenting to the emergency department with acute breathlessness: danger-sign review, airway rescue when indicated, parallel stabilization (access, monitoring, imaging, labs), working etiology classification, then branch-specific management.",
       "prefetch": {
         "patient": "Patient/{{context.patientId}}",
-        "conditions": "Condition?patient={{context.patientId}}",
         "encounters": "Encounter?patient={{context.patientId}}",
+        "conditions": "Condition?patient={{context.patientId}}",
         "observations": "Observation?patient={{context.patientId}}",
-        "procedures": "Procedure?patient={{context.patientId}}"
+        "questionnaireResponses": "QuestionnaireResponse?patient={{context.patientId}}",
+        "serviceRequests": "ServiceRequest?patient={{context.patientId}}",
+        "medicationRequests": "MedicationRequest?patient={{context.patientId}}"
       },
-      "libraryId": "AtriusCMS165ControllingHighBP",
-      "libraryVersion": "0.1.0",
-      "expression": "Initial Population",
+      "libraryId": "AtriusEDAcuteBreathlessness",
+      "libraryVersion": "0.1.5",
+      "expression": "In Scope",
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
-      "planDefinitionId": "atriuscms165controllinghighbp",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/atriuscms165controllinghighbp"
+      "planDefinitionId": "er-acute-breathlessness-pathway",
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/er-acute-breathlessness-pathway",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Encounter.rs",
+        "user/MedicationRequest.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/QuestionnaireResponse.rs",
+        "user/ServiceRequest.rs"
+      ]
     },
     {
       "id": "er-chest-pain-pathway",
@@ -126,45 +199,37 @@
         "medicationAdministrations": "MedicationAdministration?patient={{context.patientId}}"
       },
       "libraryId": "AtriusERChestPainPathway",
-      "libraryVersion": "0.4.2",
+      "libraryVersion": "0.4.3",
       "expression": "In Scope",
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "er-chest-pain-pathway",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/er-chest-pain-pathway"
-    },
-    {
-      "id": "er-acute-breathlessness-pathway",
-      "hook": "encounter-start",
-      "title": "Emergency Department Acute Breathlessness Pathway",
-      "description": "Person presenting to the emergency department with acute breathlessness: danger-sign review, airway rescue when indicated, parallel stabilization, working etiology classification, then branch-specific management.",
-      "prefetch": {
-        "patient": "Patient/{{context.patientId}}",
-        "encounters": "Encounter?patient={{context.patientId}}",
-        "conditions": "Condition?patient={{context.patientId}}",
-        "observations": "Observation?patient={{context.patientId}}",
-        "questionnaireResponses": "QuestionnaireResponse?patient={{context.patientId}}",
-        "serviceRequests": "ServiceRequest?patient={{context.patientId}}",
-        "medicationRequests": "MedicationRequest?patient={{context.patientId}}"
-      },
-      "libraryId": "AtriusEDAcuteBreathlessness",
-      "libraryVersion": "0.1.2",
-      "expression": "In Scope",
-      "resolveFromFhir": true,
-      "cdsHooksVersion": "1.0",
-      "planDefinitionId": "er-acute-breathlessness-pathway",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/er-acute-breathlessness-pathway"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/er-chest-pain-pathway",
+      "planDefinitionVersion": "0.4.2",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/DiagnosticReport.rs",
+        "user/Encounter.rs",
+        "user/MedicationAdministration.rs",
+        "user/MedicationRequest.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/QuestionnaireResponse.rs",
+        "user/ServiceRequest.rs"
+      ]
     },
     {
       "id": "hf-admission-protocol",
       "hook": "encounter-start",
       "title": "Heart Failure Admission Protocol",
-      "description": "Active heart failure on the chart at encounter start: propose daily weight monitoring, sodium-restricted diet, IV furosemide, and an admission BNP when none resulted in the last 24 hours.",
+      "description": "Person with active heart failure on the chart at encounter start: confirm ED eligibility features, then propose daily weight monitoring, sodium-restricted diet, IV furosemide, and an admission BNP when none resulted in the last 24 hours.",
       "prefetch": {
         "patient": "Patient/{{context.patientId}}",
         "conditions": "Condition?patient={{context.patientId}}",
         "observations": "Observation?patient={{context.patientId}}",
-        "encounters": "Encounter?patient={{context.patientId}}"
+        "encounters": "Encounter?patient={{context.patientId}}",
+        "questionnaireResponses": "QuestionnaireResponse?patient={{context.patientId}}",
+        "medicationRequests": "MedicationRequest?patient={{context.patientId}}"
       },
       "libraryId": "AtriusHFAdmission",
       "libraryVersion": "0.1.0",
@@ -172,7 +237,16 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "hf-admission-protocol",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/hf-admission-protocol"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/hf-admission-protocol",
+      "planDefinitionVersion": "0.2.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Encounter.rs",
+        "user/MedicationRequest.rs",
+        "user/Observation.rs",
+        "user/Patient.rs",
+        "user/QuestionnaireResponse.rs"
+      ]
     },
     {
       "id": "sepsis-bundle",
@@ -191,7 +265,14 @@
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "sepsis-bundle",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/sepsis-bundle"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/sepsis-bundle",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Condition.rs",
+        "user/Encounter.rs",
+        "user/Observation.rs",
+        "user/Patient.rs"
+      ]
     },
     {
       "id": "surgical-safety-checklist-rule",
@@ -204,12 +285,18 @@
         "questionnaireResponses": "QuestionnaireResponse?patient={{context.patientId}}"
       },
       "libraryId": "AtriusSurgicalSafety",
-      "libraryVersion": "0.1.0",
+      "libraryVersion": "0.1.1",
       "expression": "Surgical Safety Checklist Needed",
       "resolveFromFhir": true,
       "cdsHooksVersion": "1.0",
       "planDefinitionId": "surgical-safety-checklist-rule",
-      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/surgical-safety-checklist-rule"
+      "planDefinitionUrl": "https://atrius.in/fhir/PlanDefinition/surgical-safety-checklist-rule",
+      "planDefinitionVersion": "0.1.0",
+      "fhirScopes": [
+        "user/Encounter.rs",
+        "user/Patient.rs",
+        "user/QuestionnaireResponse.rs"
+      ]
     }
   ]
 }

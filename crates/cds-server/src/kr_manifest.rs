@@ -52,6 +52,12 @@ pub struct ManifestService {
     pub plan_definition_id: Option<String>,
     #[serde(rename = "planDefinitionUrl")]
     pub plan_definition_url: Option<String>,
+    #[serde(rename = "planDefinitionVersion")]
+    pub plan_definition_version: Option<String>,
+    #[serde(rename = "fhirScopes", default)]
+    pub fhir_scopes: Vec<String>,
+    #[serde(rename = "failurePolicy")]
+    pub failure_policy: Option<String>,
     #[serde(rename = "usageRequirements")]
     pub usage_requirements: Option<String>,
     /// CDS Hooks discovery `version` field (e.g. STU2).
@@ -137,6 +143,21 @@ pub fn demo_manifest() -> CdsServicesManifestFile {
             resolve_from_fhir: true,
             plan_definition_id: None,
             plan_definition_url: None,
+            plan_definition_version: None,
+            fhir_scopes: vec![
+                "user/Patient.rs".into(),
+                "user/Condition.rs".into(),
+                "user/Encounter.rs".into(),
+                "user/Observation.rs".into(),
+                "user/Procedure.rs".into(),
+                "user/MedicationRequest.rs".into(),
+                "user/Immunization.rs".into(),
+                "user/DiagnosticReport.rs".into(),
+                "user/ServiceRequest.rs".into(),
+                "user/AllergyIntolerance.rs".into(),
+                "user/Coverage.rs".into(),
+            ],
+            failure_policy: None,
             usage_requirements: None,
             cds_hooks_version: Some("1.0".into()),
         }],
@@ -185,6 +206,34 @@ pub fn parse_manifest_json(raw: &[u8]) -> anyhow::Result<CdsServicesManifestFile
                 s.hook,
                 helios_cds_hooks::LIBRARY_HOOK_NAMES.join(", ")
             );
+        }
+        let has_plan = s
+            .plan_definition_id
+            .as_ref()
+            .is_some_and(|x| !x.trim().is_empty())
+            || s.plan_definition_url
+                .as_ref()
+                .is_some_and(|x| !x.trim().is_empty());
+        if has_plan
+            && s.plan_definition_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .is_none()
+        {
+            anyhow::bail!(
+                "manifest service `{}`: planDefinitionVersion is required",
+                s.id
+            );
+        }
+        if s.hook == "order-sign" {
+            match s.failure_policy.as_deref().map(str::trim) {
+                Some("warn") | Some("acknowledge") => {}
+                _ => anyhow::bail!(
+                    "manifest service `{}`: order-sign requires failurePolicy warn or acknowledge",
+                    s.id
+                ),
+            }
         }
     }
 
@@ -258,9 +307,15 @@ mod tests {
 
     #[test]
     fn parses_manifest_with_plan_definition_only() {
-        let j = r#"{"services":[{"id":"a","hook":"patient-view","description":"d","planDefinitionId":"pd1"}]}"#;
+        let j = r#"{"services":[{"id":"a","hook":"patient-view","description":"d","planDefinitionId":"pd1","planDefinitionVersion":"1.0.0"}]}"#;
         let m = parse_manifest_json(j.as_bytes()).unwrap();
         assert_eq!(m.services[0].plan_definition_id.as_deref(), Some("pd1"));
+    }
+
+    #[test]
+    fn rejects_plan_definition_without_version() {
+        let j = r#"{"services":[{"id":"a","hook":"patient-view","description":"d","planDefinitionId":"pd1"}]}"#;
+        assert!(parse_manifest_json(j.as_bytes()).is_err());
     }
 
     #[test]
@@ -272,8 +327,13 @@ mod tests {
     #[test]
     fn accepts_all_library_hooks() {
         for hook in helios_cds_hooks::LIBRARY_HOOK_NAMES {
+            let extra = if *hook == "order-sign" {
+                r#","failurePolicy":"warn""#
+            } else {
+                ""
+            };
             let j = format!(
-                r#"{{"services":[{{"id":"svc-{hook}","hook":"{hook}","description":"d","libraryId":"L","expression":"E"}}]}}"#
+                r#"{{"services":[{{"id":"svc-{hook}","hook":"{hook}","description":"d","libraryId":"L","expression":"E"{extra}}}]}}"#
             );
             parse_manifest_json(j.as_bytes()).unwrap_or_else(|e| panic!("hook {hook}: {e}"));
         }

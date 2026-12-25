@@ -28,9 +28,11 @@ use axum::{
 use cds_server::{
     AppState, build_router,
     feedback_store::{FeedbackStore, guidance_response_id},
-    fhir_write_auth::{FhirWriteAuth, NoFhirWriteAuth},
+    fhir_write_auth::{FhirWriteAuth, FixedBearerAuth},
+    invocation_ledger::InvocationLedger,
     kr_manifest::demo_manifest,
-    services::{CdsEvalBackend, registry_from_manifest},
+    services::CdsEvalBackend,
+    test_support::{app_state, demo_invoke_body, sign_jwt},
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -155,18 +157,23 @@ fn state_with_store(hfs: &Hfs, auth: Arc<dyn FhirWriteAuth>) -> AppState {
     INIT.call_once(|| {
         helios_observability::metrics::init("cds-server-feedback-ring");
     });
+    let ledger = Arc::new(InvocationLedger::new());
     let store = Arc::new(FeedbackStore::new(
         reqwest::Client::new(),
         hfs.base.clone(),
         auth,
-        Some(TENANT.into()),
+        TENANT.into(),
+        ledger.clone(),
     ));
-    AppState {
-        registry: registry_from_manifest(&demo_manifest(), CdsEvalBackend::Demo, Some(store)),
-        kr_readiness: None,
-        subscription_notify: None,
-        analytics: cds_server::analytics::AnalyticsState::default(),
-    }
+    app_state(&ring_manifest(), CdsEvalBackend::Demo, Some(store), ledger)
+}
+
+fn ring_manifest() -> cds_server::kr_manifest::CdsServicesManifestFile {
+    let mut manifest = demo_manifest();
+    manifest.services[0].plan_definition_url =
+        Some("https://atrius.in/fhir/PlanDefinition/atrius-patient-view".into());
+    manifest.services[0].plan_definition_version = Some("1.0.0".into());
+    manifest
 }
 
 fn feedback_body(hook: &str, card: &str, outcome: &str) -> Value {
@@ -183,14 +190,12 @@ fn feedback_body(hook: &str, card: &str, outcome: &str) -> Value {
             },
             "userComment": "Not applicable for this stay"
         });
-    } else {
-        entry["acceptedSuggestions"] = json!([{ "id": "acs-ecg" }]);
     }
     json!({
         "feedback": [entry],
         "atriusContext": {
             "patientId": "pat-ring",
-            "practitionerId": "prac-ring",
+            "practitionerId": "1",
             "hookInstance": hook,
             "tenantId": TENANT,
             "encounterId": "enc-ring"
@@ -198,12 +203,40 @@ fn feedback_body(hook: &str, card: &str, outcome: &str) -> Value {
     })
 }
 
-async fn post_feedback(state: AppState, body: Value) -> StatusCode {
-    build_router(state, false)
+async fn invoke_card(state: AppState, hook: &str) -> String {
+    let mut body = demo_invoke_body("pat-ring");
+    body["hookInstance"] = json!(hook);
+    body["context"]["userId"] = json!("Practitioner/1");
+    body["context"]["encounterId"] = json!("enc-ring");
+    let path = format!("/cds-services/{SERVICE}");
+    let res = build_router(state)
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/cds-services/{SERVICE}/feedback"))
+                .uri(&path)
+                .header("authorization", format!("Bearer {}", sign_jwt(&path)))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    v["cards"][0]["uuid"].as_str().unwrap().to_string()
+}
+
+async fn post_feedback(state: AppState, body: Value) -> StatusCode {
+    let path = format!("/cds-services/{SERVICE}/feedback");
+    build_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("authorization", format!("Bearer {}", sign_jwt(&path)))
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -243,24 +276,29 @@ fn bundle_ids(bundle: &Value) -> Vec<String> {
 #[ignore = "needs the hfs binary; see module docs"]
 async fn feedback_is_stored_validated_replaced_and_searchable_on_hfs() {
     let hfs = start_hfs("store", &[]).await;
-    let state = state_with_store(&hfs, Arc::new(NoFhirWriteAuth));
+    let state = state_with_store(&hfs, Arc::new(FixedBearerAuth::new("unused")));
+    let card_1 = invoke_card(state.clone(), "hook-1").await;
 
     // Overridden: HFS validates the write against AtriusInGuidanceResponse.
     assert_eq!(
         post_feedback(
             state.clone(),
-            feedback_body("hook-1", "card-1", "overridden")
+            feedback_body("hook-1", &card_1, "overridden")
         )
         .await,
         StatusCode::NO_CONTENT
     );
-    let id = guidance_response_id(TENANT, SERVICE, "hook-1", "card-1");
+    let id = guidance_response_id(TENANT, SERVICE, "hook-1", &card_1);
     let (status, stored) = hfs_get(&hfs, &format!("/GuidanceResponse/{id}")).await;
     assert_eq!(status, StatusCode::OK, "{stored}");
     assert_eq!(stored["subject"]["reference"], "Patient/pat-ring");
     assert_eq!(stored["encounter"]["reference"], "Encounter/enc-ring");
-    assert_eq!(stored["identifier"][0]["value"], "card-1");
+    assert_eq!(stored["identifier"][0]["value"], card_1);
     assert_eq!(stored["requestIdentifier"]["value"], "urn:uuid:hook-1");
+    assert_eq!(
+        stored["moduleCanonical"],
+        "https://atrius.in/fhir/PlanDefinition/atrius-patient-view|1.0.0"
+    );
     assert_eq!(
         stored["reasonCode"][0]["coding"][0]["display"],
         "Clinical judgment — not applicable"
@@ -271,7 +309,7 @@ async fn feedback_is_stored_validated_replaced_and_searchable_on_hfs() {
     assert_eq!(
         post_feedback(
             state.clone(),
-            feedback_body("hook-1", "card-1", "overridden")
+            feedback_body("hook-1", &card_1, "overridden")
         )
         .await,
         StatusCode::NO_CONTENT
@@ -280,13 +318,15 @@ async fn feedback_is_stored_validated_replaced_and_searchable_on_hfs() {
     assert_ne!(again["meta"]["versionId"], version);
 
     // Accepted feedback without encounter-independent fields also validates.
+    let card_2 = invoke_card(state.clone(), "hook-1b").await;
     assert_eq!(
-        post_feedback(state.clone(), feedback_body("hook-1", "card-2", "accepted")).await,
+        post_feedback(state.clone(), feedback_body("hook-1b", &card_2, "accepted")).await,
         StatusCode::NO_CONTENT
     );
     // A second hook instance of the same card is a second resource.
+    let card_3 = invoke_card(state.clone(), "hook-2").await;
     assert_eq!(
-        post_feedback(state.clone(), feedback_body("hook-2", "card-1", "accepted")).await,
+        post_feedback(state.clone(), feedback_body("hook-2", &card_3, "accepted")).await,
         StatusCode::NO_CONTENT
     );
 
@@ -404,11 +444,12 @@ async fn client_credentials_with_tenant_claim_stores_the_resource() {
     let hfs = start_auth_hfs("auth-claim", &idp).await;
 
     let state = state_with_store(&hfs, client_credentials(&idp));
+    let card = invoke_card(state.clone(), "hook-1").await;
     assert_eq!(
-        post_feedback(state, feedback_body("hook-1", "card-1", "overridden")).await,
+        post_feedback(state, feedback_body("hook-1", &card, "overridden")).await,
         StatusCode::NO_CONTENT
     );
-    let id = guidance_response_id(TENANT, SERVICE, "hook-1", "card-1");
+    let id = guidance_response_id(TENANT, SERVICE, "hook-1", &card);
     let token = client_credentials_token(&idp).await;
     let (status, bundle) =
         hfs_get_as(&hfs, "/GuidanceResponse?patient=pat-ring", Some(&token)).await;
@@ -434,9 +475,10 @@ async fn auth_enabled_hfs_refuses_missing_or_claimless_tokens_with_502() {
     // No token at all.
     let idp = mock_idp(true).await;
     let hfs = start_auth_hfs("auth-none", &idp).await;
-    let state = state_with_store(&hfs, Arc::new(NoFhirWriteAuth));
+    let state = state_with_store(&hfs, Arc::new(FixedBearerAuth::new("")));
+    let card = invoke_card(state.clone(), "hook-1").await;
     assert_eq!(
-        post_feedback(state, feedback_body("hook-1", "card-1", "overridden")).await,
+        post_feedback(state, feedback_body("hook-1", &card, "overridden")).await,
         StatusCode::BAD_GATEWAY
     );
     drop(hfs);
@@ -445,8 +487,9 @@ async fn auth_enabled_hfs_refuses_missing_or_claimless_tokens_with_502() {
     let idp = mock_idp(false).await;
     let hfs = start_auth_hfs("auth-claimless", &idp).await;
     let state = state_with_store(&hfs, client_credentials(&idp));
+    let card = invoke_card(state.clone(), "hook-1").await;
     assert_eq!(
-        post_feedback(state, feedback_body("hook-1", "card-1", "overridden")).await,
+        post_feedback(state, feedback_body("hook-1", &card, "overridden")).await,
         StatusCode::BAD_GATEWAY
     );
 }

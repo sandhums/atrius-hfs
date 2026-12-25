@@ -7,15 +7,17 @@ use axum::{
     http::{Request, StatusCode},
 };
 use cds_server::{
-    AppState, build_router,
+    build_router,
     feedback_store::{FeedbackStore, guidance_response_id},
-    fhir_write_auth::{NoFhirWriteAuth, StaticBearerAuth},
+    fhir_write_auth::FixedBearerAuth,
+    invocation_ledger::InvocationLedger,
     kr_manifest::demo_manifest,
-    services::{CdsEvalBackend, registry_from_manifest},
+    services::CdsEvalBackend,
+    test_support::{TEST_TENANT, app_state, demo_invoke_body, sign_jwt},
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use wiremock::matchers::{header, method, path_regex};
+use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 
 fn ensure_test_metrics() {
@@ -25,10 +27,10 @@ fn ensure_test_metrics() {
     });
 }
 
-fn feedback_body(hook: &str, tenant: &str) -> Value {
+fn feedback_body(hook: &str, tenant: &str, card: &str) -> Value {
     json!({
         "feedback": [{
-            "card": "card-1",
+            "card": card,
             "outcome": "overridden",
             "overrideReason": {
                 "reason": {
@@ -42,7 +44,7 @@ fn feedback_body(hook: &str, tenant: &str) -> Value {
         }],
         "atriusContext": {
             "patientId": "pat-1",
-            "practitionerId": "prac-1",
+            "practitionerId": "1",
             "hookInstance": hook,
             "tenantId": tenant,
             "encounterId": "enc-1"
@@ -50,22 +52,21 @@ fn feedback_body(hook: &str, tenant: &str) -> Value {
     })
 }
 
-fn state_with_store(store: Option<Arc<FeedbackStore>>) -> AppState {
+fn state_with_store(
+    store: Option<Arc<FeedbackStore>>,
+    ledger: Arc<InvocationLedger>,
+) -> cds_server::AppState {
     ensure_test_metrics();
-    AppState {
-        registry: registry_from_manifest(&demo_manifest(), CdsEvalBackend::Demo, store),
-        kr_readiness: None,
-        subscription_notify: None,
-        analytics: cds_server::analytics::AnalyticsState::default(),
-    }
+    app_state(&demo_manifest(), CdsEvalBackend::Demo, store, ledger)
 }
 
-async fn post_feedback(app: axum::Router, body: Value) -> (StatusCode, String) {
+async fn post_json(app: axum::Router, path: &str, body: Value) -> (StatusCode, String) {
     let res = app
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/cds-services/atrius-patient-view/feedback")
+                .uri(path)
+                .header("authorization", format!("Bearer {}", sign_jwt(path)))
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -79,25 +80,61 @@ async fn post_feedback(app: axum::Router, body: Value) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+async fn invoke_card(state: cds_server::AppState) -> String {
+    let (status, text) = post_json(
+        build_router(state),
+        "/cds-services/atrius-patient-view",
+        demo_invoke_body("pat-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    v["cards"][0]["uuid"].as_str().unwrap().to_string()
+}
+
+fn store_for(mock: &MockServer, ledger: Arc<InvocationLedger>) -> Arc<FeedbackStore> {
+    Arc::new(FeedbackStore::new(
+        reqwest::Client::new(),
+        mock.uri(),
+        Arc::new(FixedBearerAuth::new("test-token")),
+        TEST_TENANT.into(),
+        ledger,
+    ))
+}
+
 #[tokio::test]
 async fn unset_feedback_store_is_502() {
-    let (status, _) = post_feedback(
-        build_router(state_with_store(None), false),
-        feedback_body("hook-1", "atrius-gurugram"),
+    let ledger = Arc::new(InvocationLedger::new());
+    let state = state_with_store(None, ledger.clone());
+    let card = invoke_card(state.clone()).await;
+    let (status, _) = post_json(
+        build_router(state),
+        "/cds-services/atrius-patient-view/feedback",
+        feedback_body("550e8400-e29b-41d4-a716-446655440000", TEST_TENANT, &card),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
 }
 
 #[tokio::test]
+async fn unknown_card_is_404() {
+    let mock = MockServer::start().await;
+    let ledger = Arc::new(InvocationLedger::new());
+    let store = store_for(&mock, ledger.clone());
+    let (status, text) = post_json(
+        build_router(state_with_store(Some(store), ledger)),
+        "/cds-services/atrius-patient-view/feedback",
+        feedback_body("hook-1", TEST_TENANT, "missing-card"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+}
+
+#[tokio::test]
 async fn feedback_request_without_atrius_context_is_400() {
     let mock = MockServer::start().await;
-    let store = Arc::new(FeedbackStore::new(
-        reqwest::Client::new(),
-        mock.uri(),
-        Arc::new(NoFhirWriteAuth),
-        Some("atrius-gurugram".into()),
-    ));
+    let ledger = Arc::new(InvocationLedger::new());
+    let store = store_for(&mock, ledger.clone());
     let body = json!({
         "feedback": [{
             "card": "card-1",
@@ -105,8 +142,12 @@ async fn feedback_request_without_atrius_context_is_400() {
             "outcomeTimestamp": "2026-07-11T10:00:00Z"
         }]
     });
-    let (status, text) =
-        post_feedback(build_router(state_with_store(Some(store)), false), body).await;
+    let (status, text) = post_json(
+        build_router(state_with_store(Some(store), ledger)),
+        "/cds-services/atrius-patient-view/feedback",
+        body,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert!(mock.received_requests().await.unwrap().is_empty());
 }
@@ -114,15 +155,12 @@ async fn feedback_request_without_atrius_context_is_400() {
 #[tokio::test]
 async fn tenant_mismatch_is_400() {
     let mock = MockServer::start().await;
-    let store = Arc::new(FeedbackStore::new(
-        reqwest::Client::new(),
-        mock.uri(),
-        Arc::new(NoFhirWriteAuth),
-        Some("atrius-gurugram".into()),
-    ));
-    let (status, _) = post_feedback(
-        build_router(state_with_store(Some(store)), false),
-        feedback_body("hook-1", "other-hospital"),
+    let ledger = Arc::new(InvocationLedger::new());
+    let store = store_for(&mock, ledger.clone());
+    let (status, _) = post_json(
+        build_router(state_with_store(Some(store), ledger)),
+        "/cds-services/atrius-patient-view/feedback",
+        feedback_body("hook-1", "other-hospital", "card-1"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -143,56 +181,37 @@ async fn success_puts_one_guidance_response_and_retry_replaces() {
         .mount(&mock)
         .await;
 
-    let store = Arc::new(FeedbackStore::new(
-        reqwest::Client::new(),
-        mock.uri(),
-        Arc::new(NoFhirWriteAuth),
-        Some("atrius-gurugram".into()),
-    ));
-    let app_state = state_with_store(Some(store));
-    let body = feedback_body("hook-1", "atrius-gurugram");
-    let (status, _) = post_feedback(build_router(app_state.clone(), false), body.clone()).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _) = post_feedback(build_router(app_state, false), body).await;
+    let ledger = Arc::new(InvocationLedger::new());
+    let store = store_for(&mock, ledger.clone());
+    let state = state_with_store(Some(store), ledger);
+    let card = invoke_card(state.clone()).await;
+    let body = feedback_body("550e8400-e29b-41d4-a716-446655440000", TEST_TENANT, &card);
+    let (status, text) = post_json(
+        build_router(state.clone()),
+        "/cds-services/atrius-patient-view/feedback",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    let (status, _) = post_json(
+        build_router(state),
+        "/cds-services/atrius-patient-view/feedback",
+        body,
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     let writes = stored.lock().unwrap();
     assert_eq!(writes.len(), 2);
-    let expected_id =
-        guidance_response_id("atrius-gurugram", "atrius-patient-view", "hook-1", "card-1");
+    let expected_id = guidance_response_id(
+        TEST_TENANT,
+        "atrius-patient-view",
+        "550e8400-e29b-41d4-a716-446655440000",
+        &card,
+    );
     assert_eq!(writes[0]["id"], expected_id);
     assert_eq!(writes[0]["subject"]["reference"], "Patient/pat-1");
     assert_eq!(writes[1]["id"], expected_id);
-}
-
-#[tokio::test]
-async fn two_hook_instances_write_two_ids() {
-    let mock = MockServer::start().await;
-    Mock::given(method("PUT"))
-        .and(path_regex(r"^/GuidanceResponse/[0-9a-f-]+$"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&mock)
-        .await;
-    let store = Arc::new(FeedbackStore::new(
-        reqwest::Client::new(),
-        mock.uri(),
-        Arc::new(NoFhirWriteAuth),
-        Some("atrius-gurugram".into()),
-    ));
-    let state = state_with_store(Some(store));
-    post_feedback(
-        build_router(state.clone(), false),
-        feedback_body("hook-a", "atrius-gurugram"),
-    )
-    .await;
-    post_feedback(
-        build_router(state, false),
-        feedback_body("hook-b", "atrius-gurugram"),
-    )
-    .await;
-    let reqs = mock.received_requests().await.unwrap();
-    assert_eq!(reqs.len(), 2);
-    assert_ne!(reqs[0].url.path(), reqs[1].url.path());
 }
 
 #[tokio::test]
@@ -206,12 +225,10 @@ async fn failed_write_logs_omit_user_comment() {
         })))
         .mount(&mock)
         .await;
-    let store = Arc::new(FeedbackStore::new(
-        reqwest::Client::new(),
-        mock.uri(),
-        Arc::new(NoFhirWriteAuth),
-        Some("atrius-gurugram".into()),
-    ));
+    let ledger = Arc::new(InvocationLedger::new());
+    let store = store_for(&mock, ledger.clone());
+    let state = state_with_store(Some(store), ledger);
+    let card = invoke_card(state.clone()).await;
     let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
     let writer_logs = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -219,9 +236,10 @@ async fn failed_write_logs_omit_user_comment() {
         .with_max_level(tracing::Level::TRACE)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let (status, _) = post_feedback(
-        build_router(state_with_store(Some(store)), false),
-        feedback_body("hook-1", "atrius-gurugram"),
+    let (status, _) = post_json(
+        build_router(state),
+        "/cds-services/atrius-patient-view/feedback",
+        feedback_body("550e8400-e29b-41d4-a716-446655440000", TEST_TENANT, &card),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -255,82 +273,22 @@ async fn persist_failure_is_502_and_stops_later_entries() {
         })))
         .mount(&mock)
         .await;
-    let store = Arc::new(FeedbackStore::new(
-        reqwest::Client::new(),
-        mock.uri(),
-        Arc::new(NoFhirWriteAuth),
-        Some("atrius-gurugram".into()),
-    ));
-    let mut body = feedback_body("hook-1", "atrius-gurugram");
+    let ledger = Arc::new(InvocationLedger::new());
+    let store = store_for(&mock, ledger.clone());
+    let state = state_with_store(Some(store), ledger);
+    let card = invoke_card(state.clone()).await;
+    let mut body = feedback_body("550e8400-e29b-41d4-a716-446655440000", TEST_TENANT, &card);
     body["feedback"].as_array_mut().unwrap().push(json!({
         "card": "card-2",
         "outcome": "accepted",
         "outcomeTimestamp": "2026-07-11T10:00:00Z"
     }));
-    let (status, _) = post_feedback(build_router(state_with_store(Some(store)), false), body).await;
+    let (status, _) = post_json(
+        build_router(state),
+        "/cds-services/atrius-patient-view/feedback",
+        body,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(mock.received_requests().await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn unauthenticated_write_against_401_is_502() {
-    let mock = MockServer::start().await;
-    Mock::given(method("PUT"))
-        .and(path_regex(r"^/GuidanceResponse/[0-9a-f-]+$"))
-        .respond_with(ResponseTemplate::new(401))
-        .mount(&mock)
-        .await;
-    let store = Arc::new(FeedbackStore::new(
-        reqwest::Client::new(),
-        mock.uri(),
-        Arc::new(NoFhirWriteAuth),
-        Some("atrius-gurugram".into()),
-    ));
-    let (status, _) = post_feedback(
-        build_router(state_with_store(Some(store)), false),
-        feedback_body("hook-1", "atrius-gurugram"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-}
-
-#[tokio::test]
-async fn bearer_write_succeeds() {
-    let mock = MockServer::start().await;
-    Mock::given(method("PUT"))
-        .and(path_regex(r"^/GuidanceResponse/[0-9a-f-]+$"))
-        .and(header("authorization", "Bearer test-token"))
-        .and(header("X-Tenant-ID", "atrius-gurugram"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&mock)
-        .await;
-    let store = Arc::new(FeedbackStore::new(
-        reqwest::Client::new(),
-        mock.uri(),
-        Arc::new(StaticBearerAuth::new("test-token")),
-        Some("atrius-gurugram".into()),
-    ));
-    let (status, _) = post_feedback(
-        build_router(state_with_store(Some(store)), false),
-        feedback_body("hook-1", "atrius-gurugram"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-}
-
-#[tokio::test]
-async fn unset_tenant_is_502() {
-    let mock = MockServer::start().await;
-    let store = Arc::new(FeedbackStore::new(
-        reqwest::Client::new(),
-        mock.uri(),
-        Arc::new(NoFhirWriteAuth),
-        None,
-    ));
-    let (status, _) = post_feedback(
-        build_router(state_with_store(Some(store)), false),
-        feedback_body("hook-1", "atrius-gurugram"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
 }

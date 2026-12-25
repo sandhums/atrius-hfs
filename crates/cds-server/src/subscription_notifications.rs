@@ -2,36 +2,43 @@
 //!
 //! `POST /internal/cds/fhir-notifications` accepts FHIR notification Bundles
 //! (handshake / heartbeat / event). Event notifications resolve Observation
-//! focus resources (id-only payloads fetch from clinical HFS), invoke the
-//! critical-labs CDS service as a synthetic `patient-view`, and persist any
-//! cards as FHIR `Flag` resources when a feedback FHIR base is configured.
+//! focus resources, invoke the critical-labs CDS service as a synthetic
+//! `patient-view`, and persist any cards as FHIR `Flag` resources.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use helios_cds_hooks::{CdsRequest, Indicator};
+use axum::response::{IntoResponse, Response};
+use helios_cds_hooks::{CdsRequest, FhirAuthorization, Indicator};
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::canonicals::{
     ATRIUS_IN_FLAG_PROFILE, CDS_FLAG_SYSTEM, CDS_SUBSCRIPTION_SOURCE_EXTENSION,
 };
+use crate::catalog::constant_time_eq;
 use crate::fhir_write_auth::{FhirWriteAuth, authorize_request};
+use crate::operation_outcome::status_error;
 
 const CRITICAL_LABS_SERVICE_ID: &str = "atrius-critical-labs";
 
-/// Optional wiring for the subscription rest-hook receiver.
+/// Wiring for the subscription rest-hook receiver.
 #[derive(Clone)]
 pub struct SubscriptionNotifyConfig {
-    pub webhook_secret: Option<String>,
+    pub webhook_secret: String,
     pub fhir_http: reqwest::Client,
     pub fhir_base_url: String,
+    pub fhir_server: String,
     pub fhir_auth: Arc<dyn FhirWriteAuth>,
-    pub fhir_tenant_id: Option<String>,
     /// When false, cards are logged but Flags are not written.
     pub persist_flags: bool,
+    pub invoke_budget: Duration,
+    /// Wall-clock bound for processing one notification. Production is 30 s.
+    pub deadline: Duration,
 }
 
 impl SubscriptionNotifyConfig {
@@ -44,27 +51,23 @@ pub async fn receive_fhir_notification(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::Json(bundle): axum::Json<Value>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Response {
     let Some(cfg) = state.subscription_notify.as_ref() else {
-        return Err((
+        return status_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "subscription notifications disabled (set CDS_SUBSCRIPTION_WEBHOOK_SECRET or \
-             CDS_FEEDBACK_FHIR_BASE_URL / CDS_HFS_BASE_URL)"
-                .into(),
-        ));
+            "subscription notifications disabled",
+        );
     };
 
-    if let Some(secret) = cfg.webhook_secret.as_deref()
-        && !webhook_authorized(&headers, secret)
-    {
-        return Err((
+    if !webhook_authorized(&headers, &cfg.webhook_secret) {
+        return status_error(
             StatusCode::UNAUTHORIZED,
-            "invalid or missing subscription webhook secret".into(),
-        ));
+            "invalid or missing subscription webhook secret",
+        );
     }
 
     if bundle.get("resourceType").and_then(Value::as_str) != Some("Bundle") {
-        return Err((StatusCode::BAD_REQUEST, "expected a FHIR Bundle".into()));
+        return status_error(StatusCode::BAD_REQUEST, "expected a FHIR Bundle");
     }
 
     let notification_type = notification_type(&bundle);
@@ -73,26 +76,37 @@ pub async fn receive_fhir_notification(
         "handshake" | "heartbeat" | "query-status"
     ) {
         debug!(%notification_type, "cds subscription notification ack");
-        return Ok(StatusCode::OK);
+        return StatusCode::OK.into_response();
     }
 
     let focuses = observation_focuses(&bundle);
     if focuses.is_empty() {
         debug!("cds subscription event with no Observation focus; acking");
-        return Ok(StatusCode::OK);
+        return StatusCode::OK.into_response();
     }
 
+    let snapshot = state.catalog.load();
     let cfg = Arc::clone(cfg);
-    let registry = state.registry.clone();
-    tokio::spawn(async move {
+    let registry = snapshot.registry.clone();
+    let processed = tokio::time::timeout(cfg.deadline, async {
         for focus in focuses {
-            if let Err(e) = process_observation_focus(&registry, &cfg, focus).await {
-                warn!(error = %e, "cds critical-labs subscription processing failed");
-            }
+            process_observation_focus(&registry, &cfg, focus).await?;
         }
-    });
+        Ok::<(), String>(())
+    })
+    .await;
 
-    Ok(StatusCode::OK)
+    match processed {
+        Ok(Ok(())) => StatusCode::OK.into_response(),
+        Ok(Err(e)) => {
+            warn!(error = %e, "cds critical-labs subscription processing failed");
+            status_error(StatusCode::SERVICE_UNAVAILABLE, e)
+        }
+        Err(_) => status_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "critical-labs processing exceeded 30s deadline",
+        ),
+    }
 }
 
 async fn process_observation_focus(
@@ -117,6 +131,7 @@ async fn process_observation_focus(
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
+    let period_start = observation_period_start(&observation);
 
     let Some(svc) = registry.by_id(CRITICAL_LABS_SERVICE_ID) else {
         return Err(format!(
@@ -124,20 +139,30 @@ async fn process_observation_focus(
         ));
     };
 
+    let token = cfg
+        .fhir_auth
+        .bearer_token()
+        .await?
+        .ok_or_else(|| "service token missing for synthetic invoke".to_string())?;
+
     let obs_bundle = json!({
         "resourceType": "Bundle",
         "type": "collection",
         "entry": [{ "resource": observation.clone() }]
     });
-    let hook_instance = format!(
-        "cds-sub-{patient_id}-{obs_id}-{}",
-        chrono::Utc::now().timestamp_millis()
-    );
+    let hook_instance = Uuid::new_v4().to_string();
     let request = CdsRequest {
         hook: "patient-view".into(),
-        hook_instance,
-        fhir_server: Some(cfg.fhir_base_url.clone()),
-        fhir_authorization: None,
+        hook_instance: hook_instance.clone(),
+        fhir_server: Some(cfg.fhir_server.clone()),
+        fhir_authorization: Some(FhirAuthorization {
+            access_token: token,
+            token_type: "Bearer".into(),
+            expires_in: 300,
+            scope: "system/Patient.rs system/Observation.rs".into(),
+            subject: "Device/atrius-cds-subscription".into(),
+            patient: Some(patient_id.clone()),
+        }),
         context: json!({
             "patientId": patient_id,
             "userId": "Device/atrius-cds-subscription"
@@ -160,14 +185,14 @@ async fn process_observation_focus(
         extension: None,
     };
 
-    let response = svc
-        .invoke(&request)
+    let response = tokio::time::timeout(cfg.invoke_budget, svc.invoke_unrecorded(&request))
         .await
+        .map_err(|_| "synthetic invoke exceeded CDS_INVOKE_BUDGET_MS".to_string())?
         .map_err(|e| format!("invoke {CRITICAL_LABS_SERVICE_ID}: {e}"))?;
 
     if response.cards.is_empty() {
         debug!(
-            patient_id,
+            hook_instance = %hook_instance,
             observation_id = obs_id,
             "critical-labs silent for subscription event"
         );
@@ -175,7 +200,7 @@ async fn process_observation_focus(
     }
 
     info!(
-        patient_id,
+        hook_instance = %hook_instance,
         observation_id = obs_id,
         cards = response.cards.len(),
         "critical-labs cards from subscription event"
@@ -186,7 +211,7 @@ async fn process_observation_focus(
     }
 
     for card in &response.cards {
-        post_flag(cfg, &patient_id, obs_id, card).await;
+        post_flag(cfg, &patient_id, obs_id, &period_start, card).await?;
     }
     Ok(())
 }
@@ -201,10 +226,7 @@ async fn fetch_observation(cfg: &SubscriptionNotifyConfig, id: &str) -> Result<V
         .fhir_http
         .get(&url)
         .header("Accept", "application/fhir+json");
-    let mut req = authorize_request(cfg.fhir_auth.as_ref(), req).await?;
-    if let Some(ref tenant) = cfg.fhir_tenant_id {
-        req = req.header("X-Tenant-ID", tenant);
-    }
+    let req = authorize_request(cfg.fhir_auth.as_ref(), req).await?;
     let resp = req
         .send()
         .await
@@ -226,22 +248,33 @@ fn critical_labs_flag_id(observation_id: &str) -> String {
     format!("flag-{observation_id}")
 }
 
+fn observation_period_start(obs: &Value) -> String {
+    obs.get("effectiveDateTime")
+        .and_then(Value::as_str)
+        .map(|s| s.chars().take(10).collect::<String>())
+        .filter(|s| s.len() == 10)
+        .or_else(|| {
+            obs.get("effectivePeriod")
+                .and_then(|p| p.get("start"))
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(10).collect())
+        })
+        .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string())
+}
+
 async fn post_flag(
     cfg: &SubscriptionNotifyConfig,
     patient_id: &str,
     observation_id: &str,
+    period_start: &str,
     card: &helios_cds_hooks::Card,
-) {
+) -> Result<(), String> {
     let code = match card.indicator {
         Indicator::Critical => "critical",
         Indicator::Warning => "warning",
         Indicator::Info => "info",
     };
     let flag_id = critical_labs_flag_id(observation_id);
-    let period_start = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    // Display-only `author` trips Helios ref-1. AtriusInFlag example is
-    // status + code.text + subject + period.start — PUT by observation id so
-    // smokes can GET Flag/flag-{obs} instead of searching (HFS search lag).
     let flag = json!({
         "resourceType": "Flag",
         "id": flag_id,
@@ -278,41 +311,21 @@ async fn post_flag(
         .put(&url)
         .header("Content-Type", "application/fhir+json")
         .json(&flag);
-    let mut req = match authorize_request(cfg.fhir_auth.as_ref(), req).await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(
-                patient_id,
-                observation_id,
-                error = %e,
-                "critical-labs Flag auth failed before write"
-            );
-            return;
-        }
-    };
-    if let Some(ref tenant) = cfg.fhir_tenant_id {
-        req = req.header("X-Tenant-ID", tenant);
+    let req = authorize_request(cfg.fhir_auth.as_ref(), req).await?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Flag write failed: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "Flag write HTTP {status}: {}",
+            body.chars().take(300).collect::<String>()
+        ));
     }
-
-    match req.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            debug!(patient_id, observation_id, "critical-labs Flag persisted");
-        }
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            warn!(
-                patient_id,
-                observation_id,
-                %status,
-                body = %body.chars().take(300).collect::<String>(),
-                "critical-labs Flag write rejected"
-            );
-        }
-        Err(e) => {
-            warn!(patient_id, observation_id, error = %e, "critical-labs Flag write failed");
-        }
-    }
+    debug!(observation_id, "critical-labs Flag persisted");
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -368,7 +381,6 @@ fn observation_focuses(bundle: &Value) -> Vec<ObservationFocus> {
         }
     }
 
-    // Parameters focus references (id-only payloads).
     if let Some(status) = entries.first().and_then(|e| e.get("resource"))
         && let Some(params) = status.get("parameter").and_then(Value::as_array)
     {
@@ -399,7 +411,6 @@ fn observation_focuses(bundle: &Value) -> Vec<ObservationFocus> {
         }
     }
 
-    // Native R5-style focus on SubscriptionStatus notificationEvent.
     if let Some(status) = entries.first().and_then(|e| e.get("resource"))
         && let Some(events) = status.get("notificationEvent").and_then(Value::as_array)
     {
@@ -440,30 +451,25 @@ fn patient_id_from_observation(obs: &Value) -> Option<String> {
 }
 
 fn webhook_authorized(headers: &HeaderMap, secret: &str) -> bool {
-    if let Some(header) = headers
-        .get("x-cds-webhook-secret")
-        .and_then(|v| v.to_str().ok())
-        && header == secret
-    {
-        return true;
-    }
-    if let Some(auth) = headers
+    let Some(auth) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-    {
-        let bearer = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "));
-        if bearer == Some(secret) {
-            return true;
-        }
-    }
-    false
+    else {
+        return false;
+    };
+    let Some(bearer) = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    constant_time_eq(bearer.trim(), secret)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
 
     #[test]
     fn parses_id_only_observation_focus() {
@@ -524,5 +530,24 @@ mod tests {
             patient_id_from_observation(focuses[0].resource.as_ref().unwrap()).as_deref(),
             Some("p1")
         );
+    }
+
+    #[test]
+    fn webhook_accepts_bearer_and_rejects_legacy_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret-1"),
+        );
+        assert!(webhook_authorized(&headers, "secret-1"));
+        let mut legacy = HeaderMap::new();
+        legacy.insert("x-cds-webhook-secret", HeaderValue::from_static("secret-1"));
+        assert!(!webhook_authorized(&legacy, "secret-1"));
+    }
+
+    #[test]
+    fn period_start_uses_observation_date() {
+        let obs = json!({"effectiveDateTime": "2026-03-04T11:22:33Z"});
+        assert_eq!(observation_period_start(&obs), "2026-03-04");
     }
 }

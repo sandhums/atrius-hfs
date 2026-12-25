@@ -1,26 +1,4 @@
 //! Configuration for `cds-server` (CLI + env).
-//!
-//! # Environment variables (`CDS_*`)
-//!
-//! | Variable | Role |
-//! |----------|------|
-//! | `CDS_CLINICAL_REASONING_URL` | JVM sidecar base; empty → demo mode (no ELM) |
-//! | `CDS_HFS_BASE_URL` | **`hfsBaseUrl` sent to sidecar** — clinical data (patient chart HFS) |
-//! | `CDS_HTS_BASE_URL` | **`htsBaseUrl`** — HTS for ValueSet expansion during CQL |
-//! | `CDS_LIBRARY_BASE_URL` | **`libraryBaseUrl`** — KR for primary + include `Library` reads and manifest Binary fetch |
-//! | `CDS_SERVICES_MANIFEST_PATH` | Local JSON catalog (overrides KR Binary when set) |
-//! | `CDS_KR_SERVICES_BINARY_ID` | KR `Binary.id` holding base64 JSON service catalog |
-//! | `CDS_SIDECAR_TIMEOUT_SECS` | HTTP timeout for evaluate calls (default 120s) |
-//! | `CDS_MEASUREMENT_PERIOD_LOW` | eCQM reporting interval start (`YYYY-MM-DD`) → CQL `Measurement Period` |
-//! | `CDS_MEASUREMENT_PERIOD_HIGH` | eCQM reporting interval end (`YYYY-MM-DD`) |
-//! | `CDS_REQUIRE_FHIR_AUTHORIZATION` | Reject invoke without `fhirAuthorization` (production SMART) |
-//! | `CDS_FHIR_SERVER_ALLOWLIST` | Comma-separated allowed `fhirServer` hosts when SMART token is present |
-//! | `CDS_REQUIRE_LIBRARY_VERSION` | Require `libraryVersion` on every manifest evaluate service |
-//! | `CDS_VALIDATE_KR_LIBRARIES` | Probe KR for pinned libraries at startup (`GET /ready`) |
-//! | `CDS_SUBSCRIPTION_WEBHOOK_SECRET` | Optional shared secret for HFS → cds-server rest-hooks |
-//! | `CDS_FEEDBACK_FHIR_*` | Also used to POST critical-lab `Flag` resources from subscription events |
-//! | `CDS_FEEDBACK_OAUTH_*` | Client-credentials mint for feedback/Flag writes (preferred over static bearer) |
-//! | `CDS_ANALYTICS_CATALOG_PATH` | Optional JSON catalog for `POST /v1/nl-views` (defaults to the embedded bronze/SQLQuery pack) |
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -33,7 +11,6 @@ use crate::clinical_reasoning::{
 use anyhow::Context as _;
 use clap::Parser;
 
-use crate::fhir_authorization::FhirAccessPolicy;
 use crate::library_version::LibraryVersionPolicy;
 use crate::measurement_period::MeasurementPeriod;
 
@@ -50,12 +27,40 @@ pub struct Args {
     pub port: u16,
 
     /// Log level (RUST_LOG style supported via tracing-subscriber env filter).
-    #[arg(long, env = "CDS_LOG_LEVEL", default_value = "debug")]
+    #[arg(long, env = "CDS_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
 
-    /// Enable CORS (wildcard origins when true).
-    #[arg(long, env = "CDS_ENABLE_CORS", default_value = "true")]
-    pub enable_cors: bool,
+    /// Hospital tenant this process serves.
+    #[arg(long, env = "CDS_TENANT_ID")]
+    pub tenant_id: String,
+
+    /// Expected `fhirServer` on every invoke.
+    #[arg(long, env = "CDS_FHIR_SERVER")]
+    pub fhir_server: String,
+
+    /// Pinned BFF JWKS URL.
+    #[arg(long, env = "CDS_CLIENT_JWKS_URL")]
+    pub client_jwks_url: String,
+
+    /// Expected BFF JWT `iss`.
+    #[arg(long, env = "CDS_CLIENT_ISSUER")]
+    pub client_issuer: String,
+
+    /// Public base URL used to build the expected JWT `aud` (`{base}{path}`).
+    #[arg(long, env = "CDS_AUDIENCE_BASE_URL")]
+    pub audience_base_url: String,
+
+    /// Bearer for `POST /admin/catalog/reload`.
+    #[arg(long, env = "CDS_ADMIN_TOKEN")]
+    pub admin_token: String,
+
+    /// Invoke budget in milliseconds. Required.
+    #[arg(long, env = "CDS_INVOKE_BUDGET_MS")]
+    pub invoke_budget_ms: u64,
+
+    /// Caller bearer for the shared JVM sidecar.
+    #[arg(long, env = "CDS_SIDECAR_CLIENT_TOKEN")]
+    pub sidecar_client_token: Option<String>,
 
     /// JVM clinical reasoning sidecar base URL. Unset or empty → demo mode (no ELM evaluation).
     #[arg(
@@ -65,7 +70,7 @@ pub struct Args {
     )]
     pub clinical_reasoning_url: Option<String>,
 
-    /// Clinical FHIR REST base (`hfsBaseUrl` → sidecar). Use the listen URL of your HFS process (scheme/host/port/path prefix), e.g. `http://localhost:8082` when `HFS_SERVER_PORT=8082`.
+    /// Clinical FHIR REST base (`hfsBaseUrl` → sidecar).
     #[arg(
         long,
         env = "CDS_HFS_BASE_URL",
@@ -73,7 +78,7 @@ pub struct Args {
     )]
     pub hfs_base_url: String,
 
-    /// Terminology FHIR REST base (`htsBaseUrl` → sidecar). Atrius default listen port is 9091.
+    /// Terminology FHIR REST base (`htsBaseUrl` → sidecar).
     #[arg(
         long,
         env = "CDS_HTS_BASE_URL",
@@ -81,7 +86,7 @@ pub struct Args {
     )]
     pub hts_base_url: String,
 
-    /// Knowledge repo base URL — used for `libraryBaseUrl` → sidecar and to fetch `Binary` manifests.
+    /// Knowledge repo base URL.
     #[arg(
         long,
         env = "CDS_LIBRARY_BASE_URL",
@@ -89,11 +94,11 @@ pub struct Args {
     )]
     pub library_base_url: Option<String>,
 
-    /// Local JSON manifest path (same schema as KR Binary payload). Overrides KR Binary when set.
+    /// Local JSON manifest path.
     #[arg(long, env = "CDS_SERVICES_MANIFEST_PATH")]
     pub services_manifest_path: Option<PathBuf>,
 
-    /// FHIR `Binary.id` on the KR (`GET {CDS_LIBRARY_BASE_URL}/Binary/{id}`) holding base64 JSON manifest.
+    /// FHIR `Binary.id` on the KR holding the JSON manifest.
     #[arg(long, env = "CDS_KR_SERVICES_BINARY_ID")]
     pub kr_services_binary_id: Option<String>,
 
@@ -101,26 +106,13 @@ pub struct Args {
     #[arg(long, env = "CDS_KR_MANIFEST_HTTP_TIMEOUT_SECS", default_value = "30")]
     pub kr_manifest_http_timeout_secs: u64,
 
-    /// Sidecar HTTP timeout (seconds).
-    #[arg(long, env = "CDS_SIDECAR_TIMEOUT_SECS", default_value = "120")]
-    pub sidecar_timeout_secs: u64,
-
-    /// eCQM measure reporting period start (inclusive). With [`Self::measurement_period_high`],
-    /// forwarded as the CQL `Measurement Period` parameter on every sidecar evaluate/$apply call.
+    /// eCQM measure reporting period start (inclusive).
     #[arg(long, env = "CDS_MEASUREMENT_PERIOD_LOW")]
     pub measurement_period_low: Option<String>,
 
-    /// eCQM measure reporting period end (inclusive). See [`Self::measurement_period_low`].
+    /// eCQM measure reporting period end (inclusive).
     #[arg(long, env = "CDS_MEASUREMENT_PERIOD_HIGH")]
     pub measurement_period_high: Option<String>,
-
-    /// When true, each CDS invoke must include `fhirAuthorization` (SMART bearer access to clinical FHIR).
-    #[arg(long, env = "CDS_REQUIRE_FHIR_AUTHORIZATION", default_value = "false")]
-    pub require_fhir_authorization: bool,
-
-    /// Comma-separated allowed hosts for `fhirServer` when `fhirAuthorization` is present (empty = any).
-    #[arg(long, env = "CDS_FHIR_SERVER_ALLOWLIST")]
-    pub fhir_server_allowlist: Option<String>,
 
     /// Require explicit `libraryVersion` on manifest services that use legacy CQL evaluate.
     #[arg(long, env = "CDS_REQUIRE_LIBRARY_VERSION", default_value = "false")]
@@ -131,26 +123,14 @@ pub struct Args {
     pub validate_kr_libraries: bool,
 
     /// Clinical FHIR base where CDS feedback is persisted as `GuidanceResponse`.
-    /// Empty → feedback is acknowledged but not persisted.
     #[arg(long, env = "CDS_FEEDBACK_FHIR_BASE_URL")]
     pub feedback_fhir_base_url: Option<String>,
 
-    /// Static bearer token for feedback GuidanceResponse writes (dev/smoke override).
-    /// When set, wins over `CDS_FEEDBACK_OAUTH_*`. Prefer client-credentials in long-running
-    /// processes — access tokens expire (~300s on Keycloak).
-    #[arg(long, env = "CDS_FEEDBACK_FHIR_BEARER_TOKEN")]
-    pub feedback_fhir_bearer_token: Option<String>,
-
-    /// `X-Tenant-ID` header for feedback GuidanceResponse writes (multi-tenant HFS).
-    #[arg(long, env = "CDS_FEEDBACK_FHIR_TENANT_ID")]
-    pub feedback_fhir_tenant_id: Option<String>,
-
-    /// OAuth2 token endpoint for client-credentials (e.g. Keycloak
-    /// `/realms/fhir/protocol/openid-connect/token`).
+    /// OAuth2 token endpoint for client-credentials.
     #[arg(long, env = "CDS_FEEDBACK_OAUTH_TOKEN_URL")]
     pub feedback_oauth_token_url: Option<String>,
 
-    /// Confidential client id (e.g. `cds-backend-client`).
+    /// Confidential client id (`cds-backend-{tenant}`).
     #[arg(long, env = "CDS_FEEDBACK_OAUTH_CLIENT_ID")]
     pub feedback_oauth_client_id: Option<String>,
 
@@ -166,14 +146,9 @@ pub struct Args {
     #[arg(long, env = "CDS_FEEDBACK_OAUTH_TLS_INSECURE", default_value = "false")]
     pub feedback_oauth_tls_insecure: bool,
 
-    /// Optional shared secret for `POST /internal/cds/fhir-notifications`
-    /// (`Authorization: Bearer` or `X-Cds-Webhook-Secret`).
+    /// Shared secret for `POST /internal/cds/fhir-notifications` (`Authorization: Bearer`).
     #[arg(long, env = "CDS_SUBSCRIPTION_WEBHOOK_SECRET")]
-    pub subscription_webhook_secret: Option<String>,
-
-    /// Override the embedded bronze/SQLQuery catalog used by `POST /v1/nl-views`.
-    #[arg(long, env = "CDS_ANALYTICS_CATALOG_PATH")]
-    pub analytics_catalog_path: Option<PathBuf>,
+    pub subscription_webhook_secret: String,
 }
 
 impl Args {
@@ -181,6 +156,48 @@ impl Args {
         format!("{}:{}", self.host, self.port)
             .parse()
             .expect("valid listen address")
+    }
+
+    pub fn require_startup(&self) -> anyhow::Result<()> {
+        if self.tenant_id.trim().is_empty() {
+            anyhow::bail!("CDS_TENANT_ID is required");
+        }
+        if self.fhir_server.trim().is_empty() {
+            anyhow::bail!("CDS_FHIR_SERVER is required");
+        }
+        if self.client_jwks_url.trim().is_empty() {
+            anyhow::bail!("CDS_CLIENT_JWKS_URL is required");
+        }
+        if self.client_issuer.trim().is_empty() {
+            anyhow::bail!("CDS_CLIENT_ISSUER is required");
+        }
+        if self.audience_base_url.trim().is_empty() {
+            anyhow::bail!("CDS_AUDIENCE_BASE_URL is required");
+        }
+        if self.admin_token.trim().is_empty() {
+            anyhow::bail!("CDS_ADMIN_TOKEN is required");
+        }
+        if self.invoke_budget_ms == 0 {
+            anyhow::bail!("CDS_INVOKE_BUDGET_MS is required");
+        }
+        if self.subscription_webhook_secret.trim().is_empty() {
+            anyhow::bail!("CDS_SUBSCRIPTION_WEBHOOK_SECRET is required");
+        }
+        if self.sidecar_configured()
+            && self
+                .sidecar_client_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            anyhow::bail!("CDS_SIDECAR_CLIENT_TOKEN is required when the sidecar is configured");
+        }
+        Ok(())
+    }
+
+    pub fn invoke_budget(&self) -> Duration {
+        Duration::from_millis(self.invoke_budget_ms)
     }
 
     pub fn kr_http_client(&self) -> anyhow::Result<reqwest::Client> {
@@ -202,8 +219,10 @@ impl Args {
             return Ok(None);
         }
 
-        let cfg = ClinicalReasoningConfig::new(url)
-            .request_timeout(Duration::from_secs(self.sidecar_timeout_secs));
+        let mut cfg = ClinicalReasoningConfig::new(url).request_timeout(self.invoke_budget());
+        if let Some(ref token) = self.sidecar_client_token {
+            cfg = cfg.client_token(token.clone());
+        }
         let client = ClinicalReasoningClient::new(cfg)?;
 
         let mut endpoints =
@@ -231,13 +250,6 @@ impl Args {
         MeasurementPeriod::parse_bounds(low.trim(), high.trim())
     }
 
-    pub fn fhir_access_policy(&self) -> FhirAccessPolicy {
-        FhirAccessPolicy::from_config(
-            self.require_fhir_authorization,
-            self.fhir_server_allowlist.as_deref(),
-        )
-    }
-
     pub fn library_version_policy(&self) -> LibraryVersionPolicy {
         LibraryVersionPolicy::from_config(self.require_library_version, self.validate_kr_libraries)
     }
@@ -249,7 +261,6 @@ impl Args {
             .filter(|s| !s.is_empty())
     }
 
-    /// HTTP client for feedback/Flag FHIR calls (always verifies TLS).
     fn feedback_http_client(&self) -> anyhow::Result<reqwest::Client> {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -257,7 +268,6 @@ impl Args {
             .context("reqwest client for feedback FHIR writes")
     }
 
-    /// HTTP client for OAuth token mint (may skip TLS verify for local Keycloak).
     fn feedback_oauth_http_client(&self) -> anyhow::Result<reqwest::Client> {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -271,20 +281,20 @@ impl Args {
         &self,
     ) -> anyhow::Result<Arc<dyn crate::fhir_write_auth::FhirWriteAuth>> {
         let oauth_http = self.feedback_oauth_http_client()?;
-        Ok(crate::fhir_write_auth::build_fhir_write_auth(
+        crate::fhir_write_auth::build_fhir_write_auth(
             oauth_http,
-            self.feedback_fhir_bearer_token.as_deref(),
             self.feedback_oauth_token_url.as_deref(),
             self.feedback_oauth_client_id.as_deref(),
             self.feedback_oauth_client_secret.as_deref(),
             self.feedback_oauth_scope.as_deref(),
-        ))
+        )
     }
 
     /// Feedback persistence store when `CDS_FEEDBACK_FHIR_BASE_URL` is configured.
     pub fn feedback_store(
         &self,
         auth: Arc<dyn crate::fhir_write_auth::FhirWriteAuth>,
+        ledger: Arc<crate::invocation_ledger::InvocationLedger>,
     ) -> anyhow::Result<Option<Arc<crate::feedback_store::FeedbackStore>>> {
         let Some(base) = self
             .feedback_fhir_base_url
@@ -299,59 +309,12 @@ impl Args {
             http,
             base,
             auth,
-            self.feedback_fhir_tenant_id.clone(),
+            self.tenant_id.clone(),
+            ledger,
         ))))
     }
 
-    /// Measure / cohort / ViewDefinition suggestion façade.
-    pub fn analytics_state(
-        &self,
-        sidecar: Option<(Arc<ClinicalReasoningClient>, Arc<FhirServiceEndpoints>)>,
-        write_auth: Arc<dyn crate::fhir_write_auth::FhirWriteAuth>,
-        measurement_period: Option<crate::measurement_period::MeasurementPeriod>,
-    ) -> anyhow::Result<crate::analytics::AnalyticsState> {
-        let catalog = if let Some(path) = &self.analytics_catalog_path {
-            crate::analytics::catalog::ViewCatalog::load_file(path).map_err(anyhow::Error::msg)?
-        } else {
-            crate::analytics::catalog::ViewCatalog::embedded()
-        };
-        catalog.validate().map_err(anyhow::Error::msg)?;
-
-        let persist_base = self
-            .feedback_fhir_base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.hfs_base_url.trim());
-        let persist = if persist_base.is_empty() {
-            None
-        } else {
-            let http = self.feedback_http_client()?;
-            Some(Arc::new(crate::analytics::persist::FhirPersister::new(
-                http,
-                persist_base,
-                write_auth,
-                self.feedback_fhir_tenant_id.clone(),
-            )))
-        };
-
-        let engine = sidecar.map(|(client, endpoints)| {
-            Arc::new(crate::analytics::AnalyticsEngine {
-                client,
-                endpoints,
-                persist: persist.clone(),
-                measurement_period,
-                cohort_concurrency: crate::analytics::cohort::DEFAULT_COHORT_CONCURRENCY,
-            })
-        });
-
-        Ok(crate::analytics::AnalyticsState {
-            catalog: Arc::new(catalog),
-            engine,
-        })
-    }
-
-    /// Rest-hook receiver config (Observation fetch + optional Flag writes).
+    /// Rest-hook receiver config (Observation fetch + Flag writes).
     pub fn subscription_notify_config(
         &self,
         auth: Arc<dyn crate::fhir_write_auth::FhirWriteAuth>,
@@ -368,28 +331,22 @@ impl Args {
         }
 
         let http = self.feedback_http_client()?;
-
         let persist_flags = self
             .feedback_fhir_base_url
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
 
-        let secret = self
-            .subscription_webhook_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
         Ok(Some(Arc::new(
             crate::subscription_notifications::SubscriptionNotifyConfig {
-                webhook_secret: secret,
+                webhook_secret: self.subscription_webhook_secret.trim().to_string(),
                 fhir_http: http,
                 fhir_base_url: fhir_base.to_string(),
+                fhir_server: self.fhir_server.clone(),
                 fhir_auth: auth,
-                fhir_tenant_id: self.feedback_fhir_tenant_id.clone(),
                 persist_flags,
+                invoke_budget: self.invoke_budget(),
+                deadline: std::time::Duration::from_secs(30),
             },
         )))
     }
@@ -401,4 +358,59 @@ pub struct EvalTargets {
     pub expression: String,
     pub library_version: Option<String>,
     pub resolve_from_fhir: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(extra: &[&str]) -> Args {
+        let mut args = vec![
+            "cds-server",
+            "--tenant-id",
+            "atrius-gurugram",
+            "--fhir-server",
+            "http://127.0.0.1:8082",
+            "--client-jwks-url",
+            "http://127.0.0.1:8084/jwks",
+            "--client-issuer",
+            "http://localhost:8084",
+            "--audience-base-url",
+            "http://127.0.0.1:8095",
+            "--admin-token",
+            "admin",
+            "--invoke-budget-ms",
+            "1000",
+            "--subscription-webhook-secret",
+            "secret",
+            "--clinical-reasoning-url",
+            "",
+        ];
+        args.extend_from_slice(extra);
+        Args::try_parse_from(args).expect("args")
+    }
+
+    #[test]
+    fn missing_tenant_is_refused() {
+        let mut args = parse(&[]);
+        args.tenant_id.clear();
+        let err = args.require_startup().unwrap_err().to_string();
+        assert!(err.contains("CDS_TENANT_ID"), "{err}");
+    }
+
+    #[test]
+    fn incomplete_oauth_triple_is_refused() {
+        let args = parse(&[
+            "--feedback-oauth-token-url",
+            "http://kc/token",
+            "--feedback-oauth-client-id",
+            "cds-backend-atrius-gurugram",
+        ]);
+        let err = match args.feedback_write_auth() {
+            Ok(_) => panic!("incomplete oauth must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("CDS_FEEDBACK_OAUTH"), "{err}");
+    }
 }
