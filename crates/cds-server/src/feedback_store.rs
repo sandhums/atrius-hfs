@@ -352,12 +352,8 @@ fn override_reason_codeable(feedback: &Feedback) -> Result<Value, CdsHooksError>
             "overrideReason.reason.system must be the Atrius CDS override-reason CodeSystem".into(),
         ));
     }
-    let display = coding
-        .display
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| override_reason_display(code));
+    // The display is the CodeSystem's, never the caller's text.
+    let display = override_reason_display(code);
     Ok(json!({
         "coding": [{
             "system": CDS_OVERRIDE_REASON_SYSTEM,
@@ -429,7 +425,7 @@ mod tests {
                 reason: Some(Coding {
                     code: "clinical-judgment".into(),
                     system: crate::canonicals::CDS_OVERRIDE_REASON_SYSTEM.into(),
-                    display: Some("Clinical judgment".into()),
+                    display: Some("Caller supplied text".into()),
                 }),
                 user_comment: Some("Not applicable for this patient".into()),
             }),
@@ -517,6 +513,10 @@ mod tests {
         assert_eq!(
             gr["reasonCode"][0]["coding"][0]["system"],
             CDS_OVERRIDE_REASON_SYSTEM
+        );
+        assert_eq!(
+            gr["reasonCode"][0]["coding"][0]["display"],
+            "Clinical judgment — not applicable"
         );
     }
 

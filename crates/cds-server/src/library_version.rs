@@ -45,10 +45,10 @@ pub fn collect_library_pins(manifest: &CdsServicesManifestFile) -> Vec<LibraryPi
     let mut seen = HashSet::new();
     let mut pins = Vec::new();
     for svc in &manifest.services {
-        if let Some(pin) = pin_from_service(svc) {
-            if seen.insert((pin.library_id.clone(), pin.library_version.clone())) {
-                pins.push(pin);
-            }
+        if let Some(pin) = pin_from_service(svc)
+            && seen.insert((pin.library_id.clone(), pin.library_version.clone()))
+        {
+            pins.push(pin);
         }
     }
     pins.sort_by(|a, b| {

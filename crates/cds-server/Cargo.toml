@@ -48,6 +48,8 @@ name = "live_sidecar_roundtrip"
 wiremock = "0.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
+# `feedback_hfs_ring` signs bearer tokens for an auth-enabled `hfs`.
+jsonwebtoken = "9"
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

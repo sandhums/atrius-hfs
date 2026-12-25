@@ -76,14 +76,13 @@ pub fn resolve_clinical_fhir_access(
             validate_fhir_server_host(fhir_server, policy)?;
             if let (Some(token_patient), Some(ctx_patient)) =
                 (auth.patient.as_deref(), context_patient_id)
+                && token_patient != ctx_patient
             {
-                if token_patient != ctx_patient {
-                    tracing::warn!(
-                        token_patient = %token_patient,
-                        context_patient = %ctx_patient,
-                        "fhirAuthorization.patient differs from hook context.patientId"
-                    );
-                }
+                tracing::warn!(
+                    token_patient = %token_patient,
+                    context_patient = %ctx_patient,
+                    "fhirAuthorization.patient differs from hook context.patientId"
+                );
             }
 
             let forward = to_sidecar_authorization(auth);

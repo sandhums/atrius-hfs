@@ -383,19 +383,17 @@ fn observation_focuses(bundle: &Value) -> Vec<ObservationFocus> {
                 if part.get("name").and_then(Value::as_str) != Some("focus") {
                     continue;
                 }
-                if let Some(reference) = part
+                if let Some(id) = part
                     .get("valueReference")
                     .and_then(|r| r.get("reference"))
                     .and_then(Value::as_str)
+                    .and_then(|reference| reference.strip_prefix("Observation/"))
+                    && !out.iter().any(|f| f.id.as_deref() == Some(id))
                 {
-                    if let Some(id) = reference.strip_prefix("Observation/") {
-                        if !out.iter().any(|f| f.id.as_deref() == Some(id)) {
-                            out.push(ObservationFocus {
-                                id: Some(id.to_string()),
-                                resource: None,
-                            });
-                        }
-                    }
+                    out.push(ObservationFocus {
+                        id: Some(id.to_string()),
+                        resource: None,
+                    });
                 }
             }
         }
