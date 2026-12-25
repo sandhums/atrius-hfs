@@ -15,6 +15,7 @@
 
 pub mod schema;
 
+mod closure_table;
 mod code_system;
 pub(crate) mod concept_index_cache;
 mod concept_map;
@@ -45,6 +46,7 @@ pub(crate) type ResolvedMeta = (String, String, Option<String>);
 pub(crate) type ResolvedMetaMap = HashMap<(String, Option<String>), ResolvedMeta>;
 pub(crate) type StringOptionMap = HashMap<String, Option<String>>;
 pub(crate) type BoolMap = HashMap<String, bool>;
+pub(crate) use crate::traits::GlobalSupplements;
 pub(crate) type LookupResponseMap = HashMap<String, Arc<LookupResponse>>;
 pub(crate) type ValidateCodeResponseMap = HashMap<String, Arc<ValidateCodeResponse>>;
 /// CodeSystem URL → preferred `(system_id, version)` row.
@@ -471,6 +473,11 @@ pub struct SqliteTerminologyBackend {
     /// CodeSystem URL → `language` for `$lookup` `preferredForLanguage`.
     /// Same isolation reason as `cs_system_id_cache`.
     pub(crate) cs_language_cache: Arc<RwLock<StringOptionMap>>,
+    /// The stored global CodeSystem supplements
+    /// (`CodeSystemOperations::global_supplements`). `$lookup`, `$expand` and
+    /// `$validate-code` all ask for the list on every request, and it only
+    /// changes when a CodeSystem is written.
+    pub(crate) global_supplements_cache: Arc<RwLock<Option<GlobalSupplements>>>,
 }
 
 impl SqliteTerminologyBackend {
@@ -697,6 +704,7 @@ impl SqliteTerminologyBackend {
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_system_id_cache,
             cs_language_cache: Arc::new(RwLock::new(HashMap::new())),
+            global_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -859,6 +867,7 @@ impl SqliteTerminologyBackend {
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_system_id_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_language_cache: Arc::new(RwLock::new(HashMap::new())),
+            global_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -1096,6 +1105,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_exists_cache,
             cs_system_id_cache,
             cs_language_cache,
+            global_supplements_cache,
         } = self;
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
@@ -1129,6 +1139,10 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_system_id_cache,
             cs_language_cache,
         );
+
+        if let Ok(mut guard) = global_supplements_cache.write() {
+            *guard = None;
+        }
 
         // Exhaustive `clear!` above is the only invalidation. Import and CRUD
         // both call this hook; do not reintroduce process-wide statics.
