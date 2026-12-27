@@ -10,7 +10,7 @@ use cds_server::{
     build_router,
     feedback_store::{FeedbackStore, guidance_response_id},
     fhir_write_auth::FixedBearerAuth,
-    invocation_ledger::InvocationLedger,
+    invocation_ledger::{InvocationLedger, LedgerEntry},
     kr_manifest::demo_manifest,
     services::CdsEvalBackend,
     test_support::{TEST_TENANT, app_state, demo_invoke_body, sign_jwt},
@@ -277,9 +277,10 @@ async fn persist_failure_is_502_and_stops_later_entries() {
     let store = store_for(&mock, ledger.clone());
     let state = state_with_store(Some(store), ledger);
     let card = invoke_card(state.clone()).await;
-    let mut body = feedback_body("550e8400-e29b-41d4-a716-446655440000", TEST_TENANT, &card);
+    let second = invoke_card(state.clone()).await;
+    let mut body = feedback_body(HOOK, TEST_TENANT, &card);
     body["feedback"].as_array_mut().unwrap().push(json!({
-        "card": "card-2",
+        "card": second,
         "outcome": "accepted",
         "outcomeTimestamp": "2026-07-11T10:00:00Z"
     }));
@@ -291,4 +292,112 @@ async fn persist_failure_is_502_and_stops_later_entries() {
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+}
+
+const HOOK: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+async fn feedback_status(
+    state: cds_server::AppState,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let (status, text) = post_json(build_router(state), path, body).await;
+    let outcome = serde_json::from_str(&text).unwrap_or(Value::Null);
+    (status, outcome)
+}
+
+fn put_mock_state(mock: &MockServer) -> (cds_server::AppState, Arc<InvocationLedger>) {
+    let ledger = Arc::new(InvocationLedger::new());
+    let store = store_for(mock, ledger.clone());
+    (state_with_store(Some(store), ledger.clone()), ledger)
+}
+
+#[tokio::test]
+async fn one_unknown_entry_writes_nothing() {
+    let mock = MockServer::start().await;
+    let (state, _) = put_mock_state(&mock);
+    let card = invoke_card(state.clone()).await;
+    let mut body = feedback_body(HOOK, TEST_TENANT, &card);
+    body["feedback"].as_array_mut().unwrap().push(json!({
+        "card": "not-issued",
+        "outcome": "accepted",
+        "outcomeTimestamp": "2026-07-11T10:00:00Z"
+    }));
+    let (status, outcome) =
+        feedback_status(state, "/cds-services/atrius-patient-view/feedback", body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(outcome["resourceType"], "OperationOutcome");
+    assert!(mock.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn card_issued_by_another_service_is_404() {
+    let mock = MockServer::start().await;
+    let (state, ledger) = put_mock_state(&mock);
+    ledger.record(
+        "other-card".into(),
+        LedgerEntry::new(
+            TEST_TENANT.into(),
+            "other-service".into(),
+            HOOK.into(),
+            "pat-1".into(),
+            None,
+            "Practitioner/1".into(),
+            "https://atrius.in/fhir/PlanDefinition/x|1".into(),
+            "act".into(),
+        ),
+    );
+    let (status, _) = feedback_status(
+        state,
+        "/cds-services/atrius-patient-view/feedback",
+        feedback_body(HOOK, TEST_TENANT, "other-card"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(mock.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn context_that_differs_from_the_ledger_is_409() {
+    let mock = MockServer::start().await;
+    let (state, _) = put_mock_state(&mock);
+    let card = invoke_card(state.clone()).await;
+    let mut other_patient = feedback_body(HOOK, TEST_TENANT, &card);
+    other_patient["atriusContext"]["patientId"] = json!("pat-2");
+    let mut other_hook = feedback_body(HOOK, TEST_TENANT, &card);
+    other_hook["atriusContext"]["hookInstance"] = json!("6f1c2d3e-0000-4000-8000-000000000000");
+    let mut other_clinician = feedback_body(HOOK, TEST_TENANT, &card);
+    other_clinician["atriusContext"]["practitionerId"] = json!("2");
+    for body in [other_patient, other_hook, other_clinician] {
+        let (status, outcome) = feedback_status(
+            state.clone(),
+            "/cds-services/atrius-patient-view/feedback",
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{outcome}");
+    }
+    assert!(mock.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn suggestion_not_on_the_card_is_400() {
+    let mock = MockServer::start().await;
+    let (state, _) = put_mock_state(&mock);
+    let card = invoke_card(state.clone()).await;
+    let mut body = feedback_body(HOOK, TEST_TENANT, &card);
+    body["feedback"][0]["outcome"] = json!("accepted");
+    body["feedback"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("overrideReason");
+    body["feedback"][0]["acceptedSuggestions"] = json!([{ "id": "someone-elses-suggestion" }]);
+    let (status, outcome) =
+        feedback_status(state, "/cds-services/atrius-patient-view/feedback", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        outcome.to_string().contains("acceptedSuggestions"),
+        "{outcome}"
+    );
+    assert!(mock.received_requests().await.unwrap().is_empty());
 }

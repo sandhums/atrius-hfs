@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use cds_server::catalog::{CatalogHandle, CatalogReloader, SnapshotInput, snapshot_from_manifest};
+use cds_server::catalog::{
+    CatalogHandle, CatalogReloader, ManifestSource, SnapshotInput, snapshot_from_manifest,
+};
 use cds_server::clinical_reasoning::{
     ClinicalReasoningClient, ClinicalReasoningConfig, FhirServiceEndpoints,
 };
@@ -15,7 +17,10 @@ use cds_server::kr_manifest::parse_manifest_json;
 use cds_server::library_version::LibraryVersionPolicy;
 use cds_server::services::CdsEvalBackend;
 use cds_server::subscription_notifications::SubscriptionNotifyConfig;
-use cds_server::test_support::{TEST_FHIR_SERVER, TEST_TENANT, app_state, sign_jwt, test_jwt};
+use cds_server::test_support::{
+    TEST_FHIR_SERVER, TEST_METRICS_TOKEN, TEST_TENANT, app_state, sign_jwt, test_jwt,
+    test_metrics_token,
+};
 use cds_server::{AppState, build_router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -88,7 +93,6 @@ fn sidecar_backend(uri: &str, budget: Duration) -> CdsEvalBackend {
         fhir_server: TEST_FHIR_SERVER.into(),
         library_version_policy: LibraryVersionPolicy::default(),
         invoke_budget: budget,
-        record_ledger: true,
     }
 }
 
@@ -175,6 +179,134 @@ async fn sidecar_version_mismatch_is_502() {
     assert_eq!(body["resourceType"], "OperationOutcome");
 }
 
+fn apply_with_issues(issues: Value) -> Value {
+    let mut body = apply_ok(Some("1.0.0"));
+    body["requestGroup"]["extension"] = json!([{
+        "url": "http://hl7.org/fhir/StructureDefinition/cqf-messages",
+        "valueReference": { "reference": "#outcome" }
+    }]);
+    body["requestGroup"]["contained"] = json!([{
+        "resourceType": "OperationOutcome",
+        "id": "outcome",
+        "issue": issues
+    }]);
+    body["requestGroup"]["action"] = json!([{
+        "id": "a1",
+        "title": "should not become a card",
+        "priority": "routine"
+    }]);
+    body
+}
+
+async fn invoke_apply(sidecar_body: Value) -> (StatusCode, Value) {
+    let sidecar = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/plandefinition/apply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sidecar_body))
+        .mount(&sidecar)
+        .await;
+    let app = build_router(app_state(
+        &apply_manifest(),
+        sidecar_backend(&sidecar.uri(), Duration::from_secs(5)),
+        None,
+        Arc::new(InvocationLedger::new()),
+    ));
+    let res = app
+        .oneshot(authed(
+            "POST",
+            "/cds-services/svc-apply",
+            Body::from(invoke_body().to_string()),
+        ))
+        .await
+        .unwrap();
+    json_status(res).await
+}
+
+#[tokio::test]
+async fn apply_error_issue_is_502_with_the_sidecar_outcome_and_no_cards() {
+    ensure_test_metrics();
+    let issue = json!({
+        "severity": "error",
+        "code": "exception",
+        "diagnostics": "CQL evaluation failed: HbA1c"
+    });
+    let (status, body) = invoke_apply(apply_with_issues(json!([
+        issue.clone(),
+        { "severity": "warning", "code": "informational", "diagnostics": "ignored" }
+    ])))
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["resourceType"], "OperationOutcome");
+    assert_eq!(body["issue"], json!([issue]));
+    assert!(body.get("cards").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn apply_warnings_keep_cards_and_are_counted() {
+    ensure_test_metrics();
+    let (status, body) = invoke_apply(apply_with_issues(json!([
+        { "severity": "warning", "code": "informational", "diagnostics": "w1" },
+        { "severity": "warning", "code": "informational", "diagnostics": "w2" }
+    ])))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cards"].as_array().map(Vec::len), Some(1), "{body}");
+
+    let res = build_router(app_state(
+        &apply_manifest(),
+        CdsEvalBackend::Demo,
+        None,
+        Arc::new(InvocationLedger::new()),
+    ))
+    .oneshot(
+        Request::builder()
+            .uri("/metrics")
+            .header("authorization", format!("Bearer {TEST_METRICS_TOKEN}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let text = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("cds_apply_warnings_total") && l.contains("svc-apply"))
+        .unwrap_or_else(|| panic!("no warnings counter in {text}"));
+    let count: f64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(count >= 2.0, "{line}");
+}
+
+#[tokio::test]
+async fn kr_binary_manifest_version_is_the_hash_of_its_bytes() {
+    use base64::Engine as _;
+    let raw = br#"{"services":[{"id":"kr-svc","hook":"patient-view","description":"d","libraryId":"L","expression":"E"}]}"#;
+    let kr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/Binary/cds-services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resourceType": "Binary",
+            "contentType": "application/json",
+            "data": base64::engine::general_purpose::STANDARD.encode(raw)
+        })))
+        .mount(&kr)
+        .await;
+    let source = ManifestSource {
+        manifest_path: None,
+        kr_binary_id: Some("cds-services".into()),
+        library_base_url: Some(kr.uri()),
+        kr_http: reqwest::Client::new(),
+    };
+    let (manifest, bytes) = source.load().await.unwrap();
+    assert_eq!(manifest.services[0].id, "kr-svc");
+    assert_eq!(bytes, raw.to_vec());
+}
+
 fn critical_labs_manifest() -> cds_server::kr_manifest::CdsServicesManifestFile {
     parse_manifest_json(
         br#"{
@@ -219,9 +351,8 @@ fn webhook_state(
     hfs: &MockServer,
     persist_flags: bool,
     deadline: Duration,
-    fetch_delay: Duration,
+    ledger: Arc<InvocationLedger>,
 ) -> AppState {
-    let ledger = Arc::new(InvocationLedger::new());
     let mut state = app_state(
         &critical_labs_manifest(),
         CdsEvalBackend::Demo,
@@ -235,10 +366,8 @@ fn webhook_state(
         fhir_server: TEST_FHIR_SERVER.into(),
         fhir_auth: Arc::new(FixedBearerAuth::new("svc-token")),
         persist_flags,
-        invoke_budget: Duration::from_secs(5),
         deadline,
     }));
-    let _ = fetch_delay;
     state
 }
 
@@ -275,11 +404,12 @@ async fn webhook_success_puts_flag_with_observation_date() {
         .mount(&hfs)
         .await;
 
+    let ledger = Arc::new(InvocationLedger::new());
     let app = build_router(webhook_state(
         &hfs,
         true,
         Duration::from_secs(5),
-        Duration::from_millis(0),
+        ledger.clone(),
     ));
     let res = app
         .oneshot(
@@ -301,6 +431,10 @@ async fn webhook_success_puts_flag_with_observation_date() {
         .expect("flag put");
     let flag: Value = serde_json::from_slice(&put.body).unwrap();
     assert_eq!(flag["period"]["start"], "2026-03-04");
+    assert!(
+        ledger.is_empty(),
+        "subscription cards have no clinician to give feedback, so they are not recorded"
+    );
 }
 
 #[tokio::test]
@@ -318,7 +452,7 @@ async fn webhook_flag_failure_is_503() {
         &hfs,
         true,
         Duration::from_secs(5),
-        Duration::from_millis(0),
+        Arc::new(InvocationLedger::new()),
     ));
     let res = app
         .oneshot(
@@ -347,7 +481,7 @@ async fn webhook_deadline_is_503() {
         &hfs,
         false,
         Duration::from_millis(80),
-        Duration::from_millis(400),
+        Arc::new(InvocationLedger::new()),
     ));
     let res = app
         .oneshot(
@@ -391,10 +525,12 @@ fn reload_state(path: std::path::PathBuf) -> AppState {
     });
     let catalog = Arc::new(CatalogHandle::new(snapshot));
     let reloader = Arc::new(CatalogReloader {
-        manifest_path: Some(path),
-        kr_binary_id: None,
-        library_base_url: None,
-        kr_http: reqwest::Client::new(),
+        source: ManifestSource {
+            manifest_path: Some(path),
+            kr_binary_id: None,
+            library_base_url: None,
+            kr_http: reqwest::Client::new(),
+        },
         library_version_policy: LibraryVersionPolicy::default(),
         sidecar_configured: false,
         backend: CdsEvalBackend::Demo,
@@ -408,6 +544,7 @@ fn reload_state(path: std::path::PathBuf) -> AppState {
         catalog,
         jwt: test_jwt(),
         admin_token: Some("admin-token".into()),
+        metrics_token: test_metrics_token(),
         subscription_notify: None,
         reloader: Some(reloader),
     }

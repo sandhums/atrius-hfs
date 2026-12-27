@@ -9,6 +9,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 
 const JTI_TTL: Duration = Duration::from_secs(90);
+const JWKS_REFETCH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Claims the BFF puts on every cds-server request.
 #[derive(Debug, Clone, Deserialize)]
@@ -67,6 +68,7 @@ pub struct ClientJwtVerifier {
     tenant_id: String,
     http: reqwest::Client,
     jwks: Mutex<Option<CachedJwks>>,
+    last_refetch: Mutex<Option<Instant>>,
     seen_jti: Mutex<HashMap<String, Instant>>,
 }
 
@@ -92,6 +94,7 @@ impl ClientJwtVerifier {
             tenant_id: tenant_id.into(),
             http,
             jwks: Mutex::new(None),
+            last_refetch: Mutex::new(None),
             seen_jti: Mutex::new(HashMap::new()),
         }
     }
@@ -111,6 +114,7 @@ impl ClientJwtVerifier {
             tenant_id: tenant_id.into(),
             http: reqwest::Client::new(),
             jwks: Mutex::new(Some(CachedJwks { keys })),
+            last_refetch: Mutex::new(None),
             seen_jti: Mutex::new(HashMap::new()),
         })
     }
@@ -159,26 +163,37 @@ impl ClientJwtVerifier {
                 "CDS client JWT missing jti".into(),
             ));
         }
-        self.remember_jti(&claims.jti).await?;
         if claims.tenant.trim() != self.tenant_id {
             return Err(JwtVerifyError::Forbidden(
                 "CDS client JWT tenant does not match CDS_TENANT_ID".into(),
             ));
         }
+        self.remember_jti(&claims.jti).await?;
         Ok(claims)
     }
 
+    /// An unknown `kid` refetches the JWKS (BFF key rotation), at most once per
+    /// [`JWKS_REFETCH_INTERVAL`] and one fetch at a time, so tokens with made-up
+    /// kids cannot turn cds-server into a load generator against the BFF.
     async fn decoding_key(&self, kid: &str) -> Result<DecodingKey, JwtVerifyError> {
         if let Some(key) = self.lookup_key(kid).await {
             return Ok(key);
         }
         if !self.jwks_url.is_empty() {
-            let keys = fetch_jwks(&self.http, &self.jwks_url)
-                .await
-                .map_err(JwtVerifyError::Unauthorized)?;
-            *self.jwks.lock().await = Some(CachedJwks { keys });
+            let mut last_refetch = self.last_refetch.lock().await;
             if let Some(key) = self.lookup_key(kid).await {
                 return Ok(key);
+            }
+            let due = last_refetch.is_none_or(|at| at.elapsed() >= JWKS_REFETCH_INTERVAL);
+            if due {
+                *last_refetch = Some(Instant::now());
+                let keys = fetch_jwks(&self.http, &self.jwks_url)
+                    .await
+                    .map_err(JwtVerifyError::Unauthorized)?;
+                *self.jwks.lock().await = Some(CachedJwks { keys });
+                if let Some(key) = self.lookup_key(kid).await {
+                    return Ok(key);
+                }
             }
         }
         Err(JwtVerifyError::Unauthorized(
@@ -288,14 +303,18 @@ mod tests {
     }
 
     fn sign(jti: &str, aud: &str, tenant: &str, exp_delta: i64) -> String {
+        sign_as("bff-cds-1", "http://bff.test", jti, aud, tenant, exp_delta)
+    }
+
+    fn sign_as(kid: &str, iss: &str, jti: &str, aud: &str, tenant: &str, exp_delta: i64) -> String {
         let now = chrono::Utc::now().timestamp() as u64;
         let exp = (now as i64 + exp_delta) as u64;
         let mut header = Header::new(Algorithm::ES384);
-        header.kid = Some("bff-cds-1".into());
+        header.kid = Some(kid.into());
         encode(
             &header,
             &TestClaims {
-                iss: "http://bff.test",
+                iss,
                 sub: "atrius-clinical-bff",
                 aud,
                 exp,
@@ -387,5 +406,95 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, JwtVerifyError::Forbidden(_)));
+    }
+
+    #[tokio::test]
+    async fn wrong_tenant_does_not_burn_the_jti() {
+        let v = verifier();
+        let aud = "http://cds.test/cds-services";
+        let wrong = sign("j-shared", aud, "other-tenant", 60);
+        assert!(matches!(
+            v.verify(Some(&format!("Bearer {wrong}")), "/cds-services")
+                .await
+                .unwrap_err(),
+            JwtVerifyError::Forbidden(_)
+        ));
+        let right = sign("j-shared", aud, "atrius-gurugram", 60);
+        v.verify(Some(&format!("Bearer {right}")), "/cds-services")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wrong_issuer_is_unauthorized() {
+        let v = verifier();
+        let tok = sign_as(
+            "bff-cds-1",
+            "http://someone-else.test",
+            "j-iss",
+            "http://cds.test/cds-services",
+            "atrius-gurugram",
+            60,
+        );
+        let err = v
+            .verify(Some(&format!("Bearer {tok}")), "/cds-services")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, JwtVerifyError::Unauthorized(_)));
+    }
+
+    #[tokio::test]
+    async fn unknown_kid_refetches_the_jwks_once_per_interval() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rotated_out = JWKS.replace("bff-cds-1", "bff-cds-0");
+        let bff = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(rotated_out))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&bff)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(JWKS))
+            .with_priority(2)
+            .mount(&bff)
+            .await;
+
+        let v = ClientJwtVerifier::new(
+            format!("{}/jwks", bff.uri()),
+            "http://bff.test",
+            "http://cds.test",
+            "atrius-gurugram",
+            reqwest::Client::new(),
+        );
+        v.initial_fetch().await.unwrap();
+
+        let aud = "http://cds.test/cds-services";
+        let rotated = sign("j-rot", aud, "atrius-gurugram", 60);
+        v.verify(Some(&format!("Bearer {rotated}")), "/cds-services")
+            .await
+            .unwrap();
+
+        let unknown = sign_as(
+            "made-up",
+            "http://bff.test",
+            "j-unk",
+            aud,
+            "atrius-gurugram",
+            60,
+        );
+        for _ in 0..3 {
+            let err = v
+                .verify(Some(&format!("Bearer {unknown}")), "/cds-services")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, JwtVerifyError::Unauthorized(_)));
+        }
+        let fetches = bff.received_requests().await.unwrap().len();
+        assert_eq!(fetches, 2, "startup fetch plus one rotation refetch");
     }
 }

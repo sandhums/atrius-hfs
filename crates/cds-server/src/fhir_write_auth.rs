@@ -218,9 +218,40 @@ pub fn jwt_tenant_claim(token: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Startup check: the service token must carry `tenant_id` equal to `CDS_TENANT_ID`
+/// (or `CR_ANALYTICS_TENANT_ID`), because HFS selects the hospital database from it.
+pub fn require_token_tenant(token: &str, expected: &str) -> Result<(), String> {
+    let tenant = jwt_tenant_claim(token).ok_or("service token is missing tenant_id")?;
+    if tenant != expected {
+        return Err(format!(
+            "service token tenant_id `{tenant}` does not match the configured tenant `{expected}`"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn token_with(payload: serde_json::Value) -> String {
+        let body = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            payload.to_string(),
+        );
+        format!("e30.{body}.sig")
+    }
+
+    #[test]
+    fn service_token_tenant_must_match() {
+        let token = token_with(serde_json::json!({"tenant_id": "atrius-goa"}));
+        assert!(require_token_tenant(&token, "atrius-goa").is_ok());
+        let err = require_token_tenant(&token, "atrius-gurugram").unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        let claimless = token_with(serde_json::json!({"sub": "svc"}));
+        let err = require_token_tenant(&claimless, "atrius-goa").unwrap_err();
+        assert!(err.contains("missing tenant_id"), "{err}");
+    }
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

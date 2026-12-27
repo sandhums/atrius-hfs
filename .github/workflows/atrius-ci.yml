@@ -78,6 +78,20 @@ jobs:
       - name: cds-server
         run: cargo test -p cds-server
 
+      # Feedback against a real hfs on SQLite: PUT-as-create, enforce-mode
+      # profile validation, patient search, and bearer writes with auth on.
+      - name: cds-server feedback ring (real hfs)
+        run: |
+          cargo build -p helios-hfs
+          cargo test -p cds-server --test feedback_hfs_ring -- --ignored
+
+      # Feedback against a real hfs on SQLite: PUT-as-create, enforce-mode
+      # profile validation, patient search, and bearer writes with auth on.
+      - name: cds-server feedback ring (real hfs)
+        run: |
+          cargo build -p helios-hfs
+          cargo test -p cds-server --test feedback_hfs_ring -- --ignored
+
       - name: env drift (deploy/env examples vs code)
         run: python3 scripts/check-env-drift.py
 

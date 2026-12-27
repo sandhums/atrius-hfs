@@ -36,7 +36,6 @@ pub struct SubscriptionNotifyConfig {
     pub fhir_auth: Arc<dyn FhirWriteAuth>,
     /// When false, cards are logged but Flags are not written.
     pub persist_flags: bool,
-    pub invoke_budget: Duration,
     /// Wall-clock bound for processing one notification. Production is 30 s.
     pub deadline: Duration,
 }
@@ -185,9 +184,9 @@ async fn process_observation_focus(
         extension: None,
     };
 
-    let response = tokio::time::timeout(cfg.invoke_budget, svc.invoke_unrecorded(&request))
+    let response = svc
+        .invoke_unrecorded(&request)
         .await
-        .map_err(|_| "synthetic invoke exceeded CDS_INVOKE_BUDGET_MS".to_string())?
         .map_err(|e| format!("invoke {CRITICAL_LABS_SERVICE_ID}: {e}"))?;
 
     if response.cards.is_empty() {
@@ -211,7 +210,7 @@ async fn process_observation_focus(
     }
 
     for card in &response.cards {
-        post_flag(cfg, &patient_id, obs_id, &period_start, card).await?;
+        post_flag(cfg, &patient_id, obs_id, period_start.as_deref(), card).await?;
     }
     Ok(())
 }
@@ -248,25 +247,25 @@ fn critical_labs_flag_id(observation_id: &str) -> String {
     format!("flag-{observation_id}")
 }
 
-fn observation_period_start(obs: &Value) -> String {
-    obs.get("effectiveDateTime")
-        .and_then(Value::as_str)
-        .map(|s| s.chars().take(10).collect::<String>())
-        .filter(|s| s.len() == 10)
-        .or_else(|| {
-            obs.get("effectivePeriod")
-                .and_then(|p| p.get("start"))
-                .and_then(Value::as_str)
-                .map(|s| s.chars().take(10).collect())
-        })
-        .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string())
+/// The date the Observation itself carries, so a retried notification writes an
+/// identical Flag. `None` when the Observation has no effective or issued time.
+fn observation_period_start(obs: &Value) -> Option<String> {
+    let date = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(|s| s.chars().take(10).collect::<String>())
+            .filter(|s| s.len() == 10)
+    };
+    date(obs.get("effectiveDateTime"))
+        .or_else(|| date(obs.get("effectivePeriod").and_then(|p| p.get("start"))))
+        .or_else(|| date(obs.get("effectiveInstant")))
+        .or_else(|| date(obs.get("issued")))
 }
 
 async fn post_flag(
     cfg: &SubscriptionNotifyConfig,
     patient_id: &str,
     observation_id: &str,
-    period_start: &str,
+    period_start: Option<&str>,
     card: &helios_cds_hooks::Card,
 ) -> Result<(), String> {
     let code = match card.indicator {
@@ -275,7 +274,7 @@ async fn post_flag(
         Indicator::Info => "info",
     };
     let flag_id = critical_labs_flag_id(observation_id);
-    let flag = json!({
+    let mut flag = json!({
         "resourceType": "Flag",
         "id": flag_id,
         "meta": {
@@ -298,12 +297,14 @@ async fn post_flag(
             "text": card.summary
         },
         "subject": { "reference": format!("Patient/{patient_id}") },
-        "period": { "start": period_start },
         "extension": [{
             "url": CDS_SUBSCRIPTION_SOURCE_EXTENSION,
             "valueReference": { "reference": format!("Observation/{observation_id}") }
         }]
     });
+    if let Some(start) = period_start {
+        flag["period"] = json!({ "start": start });
+    }
 
     let url = format!("{}/Flag/{flag_id}", cfg.fhir_base_url.trim_end_matches('/'));
     let req = cfg
@@ -548,6 +549,24 @@ mod tests {
     #[test]
     fn period_start_uses_observation_date() {
         let obs = json!({"effectiveDateTime": "2026-03-04T11:22:33Z"});
-        assert_eq!(observation_period_start(&obs), "2026-03-04");
+        assert_eq!(
+            observation_period_start(&obs).as_deref(),
+            Some("2026-03-04")
+        );
+    }
+
+    #[test]
+    fn period_start_falls_back_to_the_observation_own_times_only() {
+        let issued = json!({"issued": "2026-03-05T08:00:00Z"});
+        assert_eq!(
+            observation_period_start(&issued).as_deref(),
+            Some("2026-03-05")
+        );
+        let instant = json!({"effectiveInstant": "2026-03-06T08:00:00Z", "issued": "2026-03-07"});
+        assert_eq!(
+            observation_period_start(&instant).as_deref(),
+            Some("2026-03-06")
+        );
+        assert_eq!(observation_period_start(&json!({"status": "final"})), None);
     }
 }

@@ -83,13 +83,60 @@ pub fn snapshot_from_manifest(input: SnapshotInput) -> CatalogSnapshot {
     }
 }
 
-/// Reload source and validation knobs captured at startup.
+/// Where the catalog manifest comes from: a file, a KR `Binary`, or the demo
+/// manifest. Startup and reload read it the same way, so the catalog version is
+/// always the hash of the bytes the manifest was parsed from.
 #[derive(Clone)]
-pub struct CatalogReloader {
+pub struct ManifestSource {
     pub manifest_path: Option<std::path::PathBuf>,
     pub kr_binary_id: Option<String>,
     pub library_base_url: Option<String>,
     pub kr_http: reqwest::Client,
+}
+
+impl ManifestSource {
+    /// The parsed manifest and the raw bytes it was parsed from.
+    pub async fn load(&self) -> Result<(CdsServicesManifestFile, Vec<u8>), String> {
+        if let Some(ref path) = self.manifest_path {
+            let raw = tokio::fs::read(path)
+                .await
+                .map_err(|e| format!("read manifest {}: {e}", path.display()))?;
+            let manifest = kr_manifest::parse_manifest_json(&raw).map_err(|e| e.to_string())?;
+            return Ok((manifest, raw));
+        }
+        if let Some(bid) = self
+            .kr_binary_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lb = self
+                .library_base_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "CDS_KR_SERVICES_BINARY_ID requires CDS_LIBRARY_BASE_URL".to_string()
+                })?;
+            let raw = fetch_kr_binary_bytes(&self.kr_http, lb, bid).await?;
+            let manifest = kr_manifest::parse_manifest_json(&raw).map_err(|e| e.to_string())?;
+            return Ok((manifest, raw));
+        }
+        let manifest = kr_manifest::demo_manifest();
+        let raw = serde_json::to_vec(&json!({
+            "services": [{
+                "id": "atrius-patient-view",
+                "hook": "patient-view"
+            }]
+        }))
+        .unwrap_or_default();
+        Ok((manifest, raw))
+    }
+}
+
+/// Reload source and validation knobs captured at startup.
+#[derive(Clone)]
+pub struct CatalogReloader {
+    pub source: ManifestSource,
     pub library_version_policy: LibraryVersionPolicy,
     pub sidecar_configured: bool,
     pub backend: CdsEvalBackend,
@@ -102,14 +149,18 @@ pub struct CatalogReloader {
 
 impl CatalogReloader {
     pub async fn reload(&self) -> Result<String, String> {
-        let (manifest, raw) = load_manifest_bytes(self).await?;
+        let (manifest, raw) = self.source.load().await?;
         validate_manifest_versions(&manifest, &self.library_version_policy)
             .map_err(|e| e.to_string())?;
         let kr_readiness = if self.sidecar_configured
             && self.library_version_policy.validate_kr_on_startup
-            && let Some(kr_base) = self.library_base_url.as_deref().filter(|s| !s.is_empty())
+            && let Some(kr_base) = self
+                .source
+                .library_base_url
+                .as_deref()
+                .filter(|s| !s.is_empty())
         {
-            let report = probe_kr_readiness(&self.kr_http, kr_base, &manifest).await;
+            let report = probe_kr_readiness(&self.source.kr_http, kr_base, &manifest).await;
             if !report.ok {
                 return Err(report.message);
             }
@@ -131,42 +182,6 @@ impl CatalogReloader {
         self.handle.store(snapshot);
         Ok(version)
     }
-}
-
-async fn load_manifest_bytes(
-    reloader: &CatalogReloader,
-) -> Result<(CdsServicesManifestFile, Vec<u8>), String> {
-    if let Some(ref path) = reloader.manifest_path {
-        let raw = tokio::fs::read(path)
-            .await
-            .map_err(|e| format!("read manifest: {e}"))?;
-        let manifest = kr_manifest::parse_manifest_json(&raw).map_err(|e| e.to_string())?;
-        return Ok((manifest, raw));
-    }
-    if let Some(ref bid) = reloader.kr_binary_id {
-        let bid = bid.trim();
-        if !bid.is_empty() {
-            let lb = reloader
-                .library_base_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    "CDS_KR_SERVICES_BINARY_ID requires CDS_LIBRARY_BASE_URL".to_string()
-                })?;
-            let raw = fetch_kr_binary_bytes(&reloader.kr_http, lb, bid).await?;
-            let manifest = kr_manifest::parse_manifest_json(&raw).map_err(|e| e.to_string())?;
-            return Ok((manifest, raw));
-        }
-    }
-    let manifest = kr_manifest::demo_manifest();
-    let raw = serde_json::to_vec(&json!({
-        "services": [{
-            "id": "atrius-patient-view",
-            "hook": "patient-view"
-        }]
-    }))
-    .unwrap_or_default();
-    Ok((manifest, raw))
 }
 
 async fn fetch_kr_binary_bytes(

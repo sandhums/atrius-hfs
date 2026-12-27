@@ -300,7 +300,7 @@ Passing `false` still leaves that matcher dormant. Do not take `converter/slicin
 |------|----------------|
 | `src/hooks.rs` | `MeasurementPeriodContext`, `measurement_period` on `PatientViewContext`, `LIBRARY_HOOK_NAMES`, `is_library_hook` |
 | `src/lib.rs` | Re-exports for the above |
-| `src/service.rs` | `CdsHooksError::BadGateway` |
+| `src/service.rs` | `CdsHooksError::BadGateway`, and `CdsHooksError::UpstreamOutcome` (a sidecar OperationOutcome relayed unchanged as 502) |
 
 ### `crates/auth`
 
@@ -344,7 +344,7 @@ Keep Atrius outbox, heartbeat, and `fhirPathCriteria` evaluation. Take Helios `w
 | `crates/rest/**` | Take **`main`**, re-apply [REST touch points](#cratesrest) |
 | `crates/persistence/**` | Take **`main`**, re-apply named ledger + outbox |
 | `crates/hfs/**` | Take **`main`**, re-apply [HFS touch points](#crateshfs) (`storage` + ingest validator + write observer) |
-| `crates/cds-hooks/**` | **Merge** — keep measurement period + BadGateway |
+| `crates/cds-hooks/**` | **Merge** — keep measurement period, BadGateway and UpstreamOutcome |
 | `crates/subscriptions/src/observer.rs` | Take Helios observer; `on_write` must `enqueue_resource_event`, not spawn `on_resource_event` |
 | `crates/rest/src/handlers/subscription_event.rs` | Accept Helios **delete** once batch uses `write_event` |
 | `Cargo.toml` | Take **`main`** pins/version, keep Atrius `default-members` |

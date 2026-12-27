@@ -84,6 +84,12 @@ pub enum CdsHooksError {
     #[error("bad gateway: {0}")]
     BadGateway(String),
 
+    /// The clinical engine answered with an OperationOutcome carrying `error` or
+    /// `fatal` issues (HTTP 502). The value is that OperationOutcome, returned to
+    /// the caller as is.
+    #[error("upstream OperationOutcome reported errors")]
+    UpstreamOutcome(serde_json::Value),
+
     /// An internal error occurred while processing the request.
     #[error("internal error: {0}")]
     InternalError(String),
@@ -129,7 +135,7 @@ impl CdsHooksError {
         match self {
             CdsHooksError::PreconditionFailed(_) => 412,
             CdsHooksError::InvalidContext(_) => 400,
-            CdsHooksError::BadGateway(_) => 502,
+            CdsHooksError::BadGateway(_) | CdsHooksError::UpstreamOutcome(_) => 502,
             CdsHooksError::InternalError(_) => 500,
             CdsHooksError::Unauthorized(_) => 401,
             CdsHooksError::Forbidden(_) => 403,
@@ -317,6 +323,11 @@ mod tests {
         );
         assert_eq!(
             CdsHooksError::BadGateway("upstream".to_string()).status_code(),
+            502
+        );
+        assert_eq!(
+            CdsHooksError::UpstreamOutcome(serde_json::json!({"resourceType": "OperationOutcome"}))
+                .status_code(),
             502
         );
     }

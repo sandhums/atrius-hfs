@@ -16,7 +16,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Context as _;
-use base64::Engine as _;
 use helios_cds_hooks::is_library_hook;
 use serde::Deserialize;
 
@@ -247,40 +246,6 @@ pub async fn load_manifest_from_path(
     let raw = tokio::fs::read(path.as_ref())
         .await
         .with_context(|| format!("read manifest {:?}", path.as_ref()))?;
-    parse_manifest_json(&raw)
-}
-
-/// Fetch `GET {kr_base}/Binary/{binary_id}` (`Accept: application/fhir+json`) and decode JSON payload from `Binary.data`.
-pub async fn fetch_manifest_from_kr_binary(
-    http: &reqwest::Client,
-    kr_base: &str,
-    binary_id: &str,
-) -> anyhow::Result<CdsServicesManifestFile> {
-    let kr_base = kr_base.trim_end_matches('/');
-    let url = format!("{kr_base}/Binary/{}", binary_id.trim_matches('/'));
-    let resp = http
-        .get(url)
-        .header(reqwest::header::ACCEPT, "application/fhir+json")
-        .send()
-        .await
-        .context("KR Binary GET request")?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("KR Binary read failed: HTTP {status} {body}");
-    }
-
-    let val: serde_json::Value = resp.json().await.context("KR Binary response JSON")?;
-    let data_b64 = val
-        .get("data")
-        .and_then(|v| v.as_str())
-        .context("Binary.resource missing base64 `data` field")?;
-
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(data_b64.trim())
-        .context("decode Binary.data base64")?;
-
     parse_manifest_json(&raw)
 }
 

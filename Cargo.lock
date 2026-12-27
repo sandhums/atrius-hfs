@@ -1672,6 +1672,7 @@ dependencies = [
  "helios-cds-hooks",
  "helios-observability",
  "jsonwebtoken",
+ "metrics",
  "reqwest",
  "serde",
  "serde_json",

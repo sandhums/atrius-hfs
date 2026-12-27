@@ -24,9 +24,16 @@ pub struct LedgerEntry {
 }
 
 /// Card-uuid → issuance record. Lost on restart.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InvocationLedger {
     inner: Mutex<LedgerInner>,
+    ttl: Duration,
+}
+
+impl Default for InvocationLedger {
+    fn default() -> Self {
+        Self::with_ttl(TTL)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -40,10 +47,17 @@ impl InvocationLedger {
         Self::default()
     }
 
+    fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(LedgerInner::default()),
+            ttl,
+        }
+    }
+
     pub fn record(&self, card_uuid: String, mut entry: LedgerEntry) {
         entry.issued_at = Instant::now();
         let mut inner = self.inner.lock().expect("ledger lock");
-        inner.evict_expired();
+        inner.evict_expired(self.ttl);
         if let std::collections::hash_map::Entry::Occupied(mut occupied) =
             inner.by_uuid.entry(card_uuid.clone())
         {
@@ -63,31 +77,30 @@ impl InvocationLedger {
 
     pub fn get(&self, card_uuid: &str) -> Option<LedgerEntry> {
         let mut inner = self.inner.lock().expect("ledger lock");
-        inner.evict_expired();
+        inner.evict_expired(self.ttl);
         inner.by_uuid.get(card_uuid).cloned()
     }
 
-    #[cfg(test)]
+    /// Number of live entries.
     pub fn len(&self) -> usize {
         let mut inner = self.inner.lock().expect("ledger lock");
-        inner.evict_expired();
+        inner.evict_expired(self.ttl);
         inner.by_uuid.len()
     }
 
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
 
 impl LedgerInner {
-    fn evict_expired(&mut self) {
+    fn evict_expired(&mut self, ttl: Duration) {
         let now = Instant::now();
         while let Some(id) = self.order.front() {
             let expired = self
                 .by_uuid
                 .get(id)
-                .is_none_or(|e| now.duration_since(e.issued_at) >= TTL);
+                .is_none_or(|e| now.duration_since(e.issued_at) >= ttl);
             if !expired {
                 break;
             }
@@ -160,5 +173,15 @@ mod tests {
         assert_eq!(ledger.len(), CAP);
         assert!(ledger.get("c0").is_none());
         assert!(ledger.get(&format!("c{}", CAP + 2)).is_some());
+    }
+
+    #[test]
+    fn expired_entries_are_dropped() {
+        let ledger = InvocationLedger::with_ttl(Duration::from_millis(20));
+        ledger.record("c1".into(), entry());
+        assert!(ledger.get("c1").is_some());
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(ledger.get("c1").is_none());
+        assert!(ledger.is_empty());
     }
 }

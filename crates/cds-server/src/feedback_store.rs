@@ -103,13 +103,16 @@ impl FeedbackStore {
         self.auth.mode()
     }
 
-    /// Persist every feedback entry. The first HFS or validation failure stops the rest.
+    /// Persist every feedback entry. Every entry is checked against the ledger
+    /// before the first write, so a request with one bad entry writes nothing.
+    /// The first HFS failure stops the remaining writes.
     pub async fn record(
         &self,
         service_id: &str,
         request: &AtriusFeedbackRequest,
     ) -> Result<(), CdsHooksError> {
         let ctx = validated_context(request, &self.tenant_id)?;
+        let mut writes = Vec::with_capacity(request.feedback.len());
         for feedback in &request.feedback {
             let entry = lookup_ledger_entry(&self.ledger, service_id, feedback, ctx)?;
             let id = guidance_response_id(
@@ -119,7 +122,10 @@ impl FeedbackStore {
                 &feedback.card,
             );
             let resource = guidance_response_for_feedback(&id, feedback, &entry)?;
-            self.put_guidance_response(service_id, &feedback.card, &id, resource)
+            writes.push((feedback.card.as_str(), id, resource));
+        }
+        for (card, id, resource) in writes {
+            self.put_guidance_response(service_id, card, &id, resource)
                 .await?;
         }
         Ok(())

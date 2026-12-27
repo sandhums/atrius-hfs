@@ -54,6 +54,10 @@ pub struct Args {
     #[arg(long, env = "CDS_ADMIN_TOKEN")]
     pub admin_token: String,
 
+    /// Bearer Prometheus sends to scrape `GET /metrics`. Required.
+    #[arg(long, env = "CDS_METRICS_TOKEN")]
+    pub metrics_token: String,
+
     /// Invoke budget in milliseconds. Required.
     #[arg(long, env = "CDS_INVOKE_BUDGET_MS")]
     pub invoke_budget_ms: u64,
@@ -176,6 +180,9 @@ impl Args {
         }
         if self.admin_token.trim().is_empty() {
             anyhow::bail!("CDS_ADMIN_TOKEN is required");
+        }
+        if self.metrics_token.trim().is_empty() {
+            anyhow::bail!("CDS_METRICS_TOKEN is required");
         }
         if self.invoke_budget_ms == 0 {
             anyhow::bail!("CDS_INVOKE_BUDGET_MS is required");
@@ -345,7 +352,6 @@ impl Args {
                 fhir_server: self.fhir_server.clone(),
                 fhir_auth: auth,
                 persist_flags,
-                invoke_budget: self.invoke_budget(),
                 deadline: std::time::Duration::from_secs(30),
             },
         )))
@@ -380,6 +386,8 @@ mod tests {
             "http://127.0.0.1:8095",
             "--admin-token",
             "admin",
+            "--metrics-token",
+            "metrics",
             "--invoke-budget-ms",
             "1000",
             "--subscription-webhook-secret",
@@ -397,6 +405,14 @@ mod tests {
         args.tenant_id.clear();
         let err = args.require_startup().unwrap_err().to_string();
         assert!(err.contains("CDS_TENANT_ID"), "{err}");
+    }
+
+    #[test]
+    fn missing_metrics_token_is_refused() {
+        let mut args = parse(&[]);
+        args.metrics_token.clear();
+        let err = args.require_startup().unwrap_err().to_string();
+        assert!(err.contains("CDS_METRICS_TOKEN"), "{err}");
     }
 
     #[test]

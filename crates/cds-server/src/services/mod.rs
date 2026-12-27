@@ -39,7 +39,7 @@ use crate::cr_error::map_clinical_reasoning_err;
 use crate::feedback_store::{AtriusFeedbackRequest, FeedbackStore};
 use crate::fhir_authorization::resolve_clinical_fhir_access;
 use crate::hook_context::parse_invoke_hook_context;
-use crate::invoke_metrics::log_invoke_completed;
+use crate::invoke_metrics::{count_apply_warnings, log_invoke_completed};
 use crate::kr_manifest::ManifestService;
 use crate::library_version::{LibraryVersionPolicy, ensure_invoke_library_version};
 use crate::measurement_period::resolve_measurement_period_parameters;
@@ -62,8 +62,8 @@ pub enum CdsEvalBackend {
         fhir_server: String,
         /// KR `libraryVersion` pinning policy.
         library_version_policy: LibraryVersionPolicy,
+        /// Bounds the whole invoke (`CDS_INVOKE_BUDGET_MS`).
         invoke_budget: std::time::Duration,
-        record_ledger: bool,
     },
 }
 
@@ -192,14 +192,48 @@ impl CdsInvocation for SidecarEvalService {
 }
 
 impl SidecarEvalService {
+    /// The budget bounds the whole invoke: context checks, the sidecar call and
+    /// card building. Past it the evaluation is dropped and the caller gets 504.
     async fn invoke_clinical(
         &self,
         request: &CdsRequest,
         record_cards: bool,
     ) -> Result<CdsResponse, CdsHooksError> {
-        let hook_ctx = parse_invoke_hook_context(request)?;
-
         let started = Instant::now();
+        let CdsEvalBackend::Sidecar { invoke_budget, .. } = &self.backend else {
+            return self.evaluate(request, record_cards, started).await;
+        };
+        match tokio::time::timeout(
+            *invoke_budget,
+            self.evaluate(request, record_cards, started),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                log_invoke_completed(
+                    &self.definition.id,
+                    "budget",
+                    &self.targets.library_id,
+                    self.targets.library_version.as_deref(),
+                    started,
+                    "timeout",
+                    Some(504),
+                );
+                Err(CdsHooksError::GatewayTimeout(
+                    "CDS invoke budget exceeded".into(),
+                ))
+            }
+        }
+    }
+
+    async fn evaluate(
+        &self,
+        request: &CdsRequest,
+        record_cards: bool,
+        started: Instant,
+    ) -> Result<CdsResponse, CdsHooksError> {
+        let hook_ctx = parse_invoke_hook_context(request)?;
 
         match &self.backend {
             CdsEvalBackend::Demo => {
@@ -230,10 +264,8 @@ impl SidecarEvalService {
                 measurement_period,
                 fhir_server,
                 library_version_policy,
-                invoke_budget,
-                record_ledger,
+                ..
             } => {
-                let _ = record_ledger;
                 ensure_invoke_library_version(
                     &self.targets.library_id,
                     &self.targets.library_version,
@@ -247,7 +279,6 @@ impl SidecarEvalService {
                     &self.fhir_scopes,
                     Some(hook_ctx.patient_id.as_str()),
                 )?;
-                let invoke_budget = *invoke_budget;
 
                 let use_apply = self
                     .plan_definition_id
@@ -306,12 +337,7 @@ impl SidecarEvalService {
                     );
 
                     let apply_started = std::time::Instant::now();
-                    let resp =
-                        tokio::time::timeout(invoke_budget, client.apply_plan_definition(req))
-                            .await
-                            .map_err(|_| {
-                                CdsHooksError::GatewayTimeout("CDS invoke budget exceeded".into())
-                            })?;
+                    let resp = client.apply_plan_definition(req).await;
                     let apply_ms = apply_started.elapsed().as_millis() as u64;
 
                     match resp {
@@ -319,13 +345,16 @@ impl SidecarEvalService {
                             if let Some(issues) =
                                 request_group_cards::apply_error_issues(resp.request_group_value())
                             {
-                                return Err(CdsHooksError::BadGateway(format!(
-                                    "PlanDefinition $apply failed: {issues:?}"
-                                )));
+                                return Err(CdsHooksError::UpstreamOutcome(serde_json::json!({
+                                    "resourceType": "OperationOutcome",
+                                    "issue": issues,
+                                })));
                             }
-                            for issue in request_group_cards::apply_warning_issues(
+                            let warnings = request_group_cards::apply_warning_issues(
                                 resp.request_group_value(),
-                            ) {
+                            );
+                            count_apply_warnings(&self.definition.id, warnings.len());
+                            for issue in warnings {
                                 tracing::warn!(
                                     service_id = %self.definition.id,
                                     hook_instance = %request.hook_instance,
@@ -443,11 +472,7 @@ impl SidecarEvalService {
                         "cds-server invoking clinical reasoning sidecar (legacy evaluate/expression)"
                     );
 
-                    let resp = tokio::time::timeout(invoke_budget, client.evaluate_expression(req))
-                        .await
-                        .map_err(|_| {
-                            CdsHooksError::GatewayTimeout("CDS invoke budget exceeded".into())
-                        })?;
+                    let resp = client.evaluate_expression(req).await;
 
                     match resp {
                         Ok(resp) => {
@@ -502,14 +527,6 @@ impl SidecarEvalService {
         } else {
             None
         };
-        let record = record_cards
-            && !matches!(
-                &self.backend,
-                CdsEvalBackend::Sidecar {
-                    record_ledger: false,
-                    ..
-                }
-            );
         let encounter_id = request
             .context
             .get("encounterId")
@@ -538,7 +555,7 @@ impl SidecarEvalService {
                 &self.pinned_plan_definition(),
                 self.library_version.as_deref(),
             );
-            if record {
+            if record_cards {
                 self.record_card(
                     request,
                     card,

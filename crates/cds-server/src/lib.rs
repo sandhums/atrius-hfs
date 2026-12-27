@@ -46,6 +46,7 @@ use axum::{
     Router, middleware,
     routing::{get, post},
 };
+use helios_observability::api_token::{self, ApiToken};
 
 use crate::catalog::{CatalogHandle, CatalogReloader};
 use crate::client_jwt::SharedJwtVerifier;
@@ -57,6 +58,8 @@ pub struct AppState {
     pub catalog: Arc<CatalogHandle>,
     pub jwt: SharedJwtVerifier,
     pub admin_token: Option<String>,
+    /// Bearer for `GET /metrics` (`CDS_METRICS_TOKEN`).
+    pub metrics_token: ApiToken,
     /// HFS rest-hook → critical-labs pipeline (`POST /internal/cds/fhir-notifications`).
     pub subscription_notify: Option<Arc<SubscriptionNotifyConfig>>,
     pub reloader: Option<Arc<CatalogReloader>>,
@@ -64,6 +67,10 @@ pub struct AppState {
 
 /// Axum router with CDS Hooks routes (state applied; ready for [`axum::serve`]).
 pub fn build_router(state: AppState) -> Router {
+    let metrics_token = state.metrics_token.clone();
+    let metrics = helios_observability::metrics::router().route_layer(middleware::from_fn(
+        move |request, next| api_token::require(metrics_token.clone(), &[], request, next),
+    ));
     Router::new()
         .route("/health", get(handlers::health))
         .route("/ready", get(handlers::ready))
@@ -80,6 +87,7 @@ pub fn build_router(state: AppState) -> Router {
             jwt_middleware::require_client_jwt,
         ))
         .with_state(state)
-        .merge(helios_observability::metrics::router())
+        .merge(metrics)
         .layer(middleware::from_fn(helios_observability::middleware::track))
+        .layer(middleware::from_fn(operation_outcome::ensure_outcome))
 }

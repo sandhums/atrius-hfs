@@ -11,7 +11,7 @@ use cds_server::analytics::{AnalyticsEngine, AnalyticsState, cohort};
 use cds_server::clinical_reasoning::{
     ClinicalReasoningClient, ClinicalReasoningConfig, FhirServiceEndpoints,
 };
-use cds_server::fhir_write_auth::{build_fhir_write_auth, jwt_tenant_claim};
+use cds_server::fhir_write_auth::{build_fhir_write_auth, require_token_tenant};
 use cds_server::measurement_period::MeasurementPeriod;
 use clap::Parser;
 use helios_auth::{AuthConfig, JwksBearerAuthProvider, JwksCache, NoOpJtiRevocation};
@@ -87,14 +87,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("mint cr-analytics token: {e}"))?
         .ok_or_else(|| anyhow::anyhow!("cr-analytics token mint returned empty"))?;
-    let token_tenant = jwt_tenant_claim(&token)
-        .ok_or_else(|| anyhow::anyhow!("service token is missing tenant_id"))?;
-    if token_tenant != args.tenant_id {
-        anyhow::bail!(
-            "service token tenant_id `{token_tenant}` does not match CR_ANALYTICS_TENANT_ID `{}`",
-            args.tenant_id
-        );
-    }
+    require_token_tenant(&token, &args.tenant_id).map_err(anyhow::Error::msg)?;
 
     let catalog = if let Some(path) = &args.analytics_catalog_path {
         ViewCatalog::load_file(path).map_err(anyhow::Error::msg)?

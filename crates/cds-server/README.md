@@ -106,12 +106,9 @@ Local dev without SMART: omit both fields; configured `CDS_HFS_BASE_URL` (clinic
 
 | Env | Role |
 |-----|------|
-| `CDS_REQUIRE_FHIR_AUTHORIZATION=true` | Reject invoke without `fhirAuthorization` |
-| `CDS_FHIR_SERVER_ALLOWLIST` | Comma-separated allowed `fhirServer` hosts |
 | `CDS_FEEDBACK_FHIR_BASE_URL` | Enable GuidanceResponse / Flag writes to clinical HFS |
-| `CDS_FEEDBACK_OAUTH_TOKEN_URL` / `CLIENT_ID` / `CLIENT_SECRET` | Client-credentials for those writes (preferred) |
+| `CDS_FEEDBACK_OAUTH_TOKEN_URL` / `CLIENT_ID` / `CLIENT_SECRET` | Client-credentials for those writes |
 | `CDS_FEEDBACK_OAUTH_TLS_INSECURE=true` | Local Keycloak self-signed only |
-| `CDS_FEEDBACK_FHIR_BEARER_TOKEN` | Static bearer override (expires; smoke only) |
 
 Example invoke body:
 
@@ -182,24 +179,25 @@ cargo run -p cds-server -- \
 
 Endpoints:
 
-- `GET /health`
-- `GET /cds-services` — discovery (all manifest ids)
-- `POST /cds-services/{id}` — hook payload (`application/json`)
-- `POST /cds-services/{id}/feedback`
-- `POST /v1/measure/evaluate` — sidecar `Measure/$evaluate-measure`, optional MeasureReport persist
-- `POST /v1/cohorts` — CQL expression over candidate patients → `Group` for `$export` / `$sql-export`
-- `POST /v1/nl-views` — catalog-grounded ViewDefinition / SQLQuery suggestion (no PHI, no execute)
+- `GET /health`, `GET /ready` — open
+- `GET /cds-services` — discovery (all manifest ids); BFF-signed JWT
+- `POST /cds-services/{id}` — hook payload (`application/json`); BFF-signed JWT
+- `POST /cds-services/{id}/feedback` — BFF-signed JWT
+- `POST /admin/catalog/reload` — `Authorization: Bearer $CDS_ADMIN_TOKEN`
+- `GET /metrics` — Prometheus text; `Authorization: Bearer $CDS_METRICS_TOKEN` (required at startup, separate from the admin token so a scraper cannot reload the catalog)
+
+Every error response, including Axum's own JSON rejections, unknown routes and 405s, is an `application/fhir+json` OperationOutcome. `CDS_INVOKE_BUDGET_MS` bounds each whole invoke; past it the call is dropped and the answer is 504.
 
 See **`cargo run -p cds-server -- --help`** for env names (`CDS_*`).
 
 ### Analytics (quality measures, cohorts, view suggestion)
 
-These live on cds-server because it already owns the JVM sidecar client and clinical HFS writes. They are **not** Helios `$evaluate-measure` or `$nl-search` — those stay untouched for merge cost.
+These are served by the separate **`cr-analytics`** binary in this crate (`CR_ANALYTICS_PORT`, default 8096), not by cds-server. They share the JVM sidecar client and clinical HFS writes. They are **not** Helios `$evaluate-measure` or `$nl-search` — those stay untouched for merge cost.
 
 **Measure (CMS165 and any KR `Measure`):**
 
 ```bash
-curl -s -X POST http://127.0.0.1:8095/v1/measure/evaluate \
+curl -s -X POST http://127.0.0.1:8096/v1/measure/evaluate \
   -H 'Content-Type: application/json' \
   -d '{
     "measureId": "AtriusCMS165ControllingHighBP",
@@ -209,12 +207,12 @@ curl -s -X POST http://127.0.0.1:8095/v1/measure/evaluate \
   }'
 ```
 
-cds-server fills `hfsBaseUrl` / `htsBaseUrl` / `libraryBaseUrl` from `CDS_*`, calls sidecar `POST /v1/measure/evaluate`, and PUTs/POSTs the `MeasureReport` to clinical HFS (`CDS_FEEDBACK_FHIR_BASE_URL` or `CDS_HFS_BASE_URL`). Set `"persist": false` to skip the write.
+The examples omit `Authorization`; cr-analytics requires a bearer JWT from `CR_ANALYTICS_ISSUER` (verified against `CR_ANALYTICS_JWKS_URL`). cr-analytics fills `hfsBaseUrl` / `htsBaseUrl` / `libraryBaseUrl` from `CDS_*`, calls sidecar `POST /v1/measure/evaluate`, and writes the `MeasureReport` to clinical HFS (`CDS_HFS_BASE_URL`) with its client-credentials token. Set `"persist": false` to skip the write.
 
 **CQL cohort → Group:** Patient-context CQL is evaluated per candidate id. True results become `Group.member` (`AtriusInGroup` profile). Pass that `Group/{id}` as the `group` parameter on HFS `$sql-run` / `$sql-export`, or `GET Group/{id}/$export`.
 
 ```bash
-curl -s -X POST http://127.0.0.1:8095/v1/cohorts \
+curl -s -X POST http://127.0.0.1:8096/v1/cohorts \
   -H 'Content-Type: application/json' \
   -d '{
     "libraryId": "AtriusCMS165ControllingHighBP",

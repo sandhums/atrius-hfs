@@ -9,17 +9,19 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use cds_server::{
     AppState, build_router,
-    catalog::{CatalogHandle, CatalogReloader, SnapshotInput, snapshot_from_manifest},
+    catalog::{
+        CatalogHandle, CatalogReloader, ManifestSource, SnapshotInput, snapshot_from_manifest,
+    },
     client_jwt::ClientJwtVerifier,
     config::Args,
-    fhir_write_auth::jwt_tenant_claim,
+    fhir_write_auth::require_token_tenant,
     invocation_ledger::InvocationLedger,
-    kr_manifest,
     kr_readiness::probe_kr_readiness,
     library_version::validate_manifest_versions,
     services::CdsEvalBackend,
 };
 use clap::Parser as _;
+use helios_observability::api_token::ApiToken;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -31,7 +33,16 @@ async fn main() -> anyhow::Result<()> {
     helios_observability::telemetry::init("cds-server", &log_level);
     helios_observability::metrics::init("cds-server");
 
-    let (manifest, raw) = resolve_manifest(&args).await?;
+    let source = ManifestSource {
+        manifest_path: args.services_manifest_path.clone(),
+        kr_binary_id: args.kr_services_binary_id.clone(),
+        library_base_url: args.library_base_url.clone(),
+        kr_http: args.kr_http_client()?,
+    };
+    let (manifest, raw) = source
+        .load()
+        .await
+        .map_err(|e| anyhow::anyhow!("load CDS manifest: {e}"))?;
     let library_version_policy = args.library_version_policy();
 
     validate_manifest_versions(&manifest, &library_version_policy)
@@ -97,7 +108,6 @@ async fn main() -> anyhow::Result<()> {
             fhir_server: args.fhir_server.clone(),
             library_version_policy: library_version_policy.clone(),
             invoke_budget,
-            record_ledger: true,
         },
     };
 
@@ -116,14 +126,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("mint cds-server service token: {e}"))?
         .ok_or_else(|| anyhow::anyhow!("cds-server service token mint returned empty"))?;
-    let token_tenant = jwt_tenant_claim(&token)
-        .ok_or_else(|| anyhow::anyhow!("service token is missing tenant_id"))?;
-    if token_tenant != args.tenant_id {
-        anyhow::bail!(
-            "service token tenant_id `{token_tenant}` does not match CDS_TENANT_ID `{}`",
-            args.tenant_id
-        );
-    }
+    require_token_tenant(&token, &args.tenant_id).map_err(anyhow::Error::msg)?;
     tracing::info!(
         auth_mode = write_auth.mode(),
         tenant = %args.tenant_id,
@@ -169,10 +172,7 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("fetch CDS client JWKS: {e}"))?;
 
     let reloader = Arc::new(CatalogReloader {
-        manifest_path: args.services_manifest_path.clone(),
-        kr_binary_id: args.kr_services_binary_id.clone(),
-        library_base_url: args.library_base_url.clone(),
-        kr_http: args.kr_http_client()?,
+        source,
         library_version_policy,
         sidecar_configured: args.sidecar_configured(),
         backend,
@@ -187,6 +187,8 @@ async fn main() -> anyhow::Result<()> {
         catalog,
         jwt,
         admin_token: Some(args.admin_token.clone()),
+        metrics_token: ApiToken::from_config(Some(&args.metrics_token))
+            .context("CDS_METRICS_TOKEN is required")?,
         subscription_notify,
         reloader: Some(reloader),
     });
@@ -223,36 +225,4 @@ async fn shutdown_signal() {
         _ = ctrl_c => tracing::info!("received ctrl-c, shutting down"),
         _ = terminate => tracing::info!("received SIGTERM, shutting down"),
     }
-}
-
-async fn resolve_manifest(
-    args: &Args,
-) -> anyhow::Result<(kr_manifest::CdsServicesManifestFile, Vec<u8>)> {
-    if let Some(ref path) = args.services_manifest_path {
-        let raw = tokio::fs::read(path)
-            .await
-            .with_context(|| format!("read manifest {path:?}"))?;
-        let manifest = kr_manifest::parse_manifest_json(&raw)?;
-        return Ok((manifest, raw));
-    }
-
-    if let Some(ref bid) = args.kr_services_binary_id {
-        let bid = bid.trim();
-        if !bid.is_empty() {
-            let lb = args
-                .library_base_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .context("CDS_KR_SERVICES_BINARY_ID requires a non-empty CDS_LIBRARY_BASE_URL")?;
-            let http = args.kr_http_client()?;
-            let manifest = kr_manifest::fetch_manifest_from_kr_binary(&http, lb, bid).await?;
-            let raw =
-                serde_json::to_vec(&serde_json::json!({ "services": [] })).unwrap_or_default();
-            return Ok((manifest, raw));
-        }
-    }
-
-    let manifest = kr_manifest::demo_manifest();
-    let raw = b"demo".to_vec();
-    Ok((manifest, raw))
 }

@@ -38,7 +38,7 @@ pub async fn require_client_jwt(
 }
 
 fn is_open_path(path: &str) -> bool {
-    matches!(path, "/health" | "/ready" | "/metrics")
+    matches!(path, "/health" | "/ready")
 }
 
 async fn authorize_admin(state: &AppState, request: Request, next: Next) -> Response {

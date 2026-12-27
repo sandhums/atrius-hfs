@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use helios_observability::api_token::ApiToken;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use uuid::Uuid;
@@ -59,6 +60,12 @@ pub fn test_jwt() -> Arc<ClientJwtVerifier> {
     )
 }
 
+pub const TEST_METRICS_TOKEN: &str = "metrics-token";
+
+pub fn test_metrics_token() -> ApiToken {
+    ApiToken::from_config(Some(TEST_METRICS_TOKEN)).expect("metrics token")
+}
+
 pub fn demo_invoke_body(patient_id: &str) -> serde_json::Value {
     serde_json::json!({
         "hook": "patient-view",
@@ -99,6 +106,7 @@ pub fn app_state(
         catalog: Arc::new(CatalogHandle::new(snapshot)),
         jwt: test_jwt(),
         admin_token: Some("admin-token".into()),
+        metrics_token: test_metrics_token(),
         subscription_notify: None,
         reloader: None,
     }
