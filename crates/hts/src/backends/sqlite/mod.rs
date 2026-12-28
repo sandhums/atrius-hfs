@@ -16,11 +16,14 @@
 pub mod schema;
 
 mod closure_table;
+pub(crate) mod code_case;
 mod code_system;
 pub(crate) mod concept_index_cache;
 mod concept_map;
 mod request_scope;
 pub(crate) mod resource_identity;
+pub(crate) mod translate_store;
+pub(crate) mod use_refusal;
 mod value_set;
 
 pub(crate) use code_system::invalidate_cs_language_cache;
@@ -28,6 +31,7 @@ pub(crate) use request_scope::request_blocking;
 pub(crate) use value_set::invalidate_cs_id_cache;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -35,6 +39,8 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use tracing::info;
 
+use crate::backends::concept_closure::{ClosureRebuild, MAX_CLOSURE_ROWS};
+use crate::backends::response_cache::{ResponseCache, response_cache};
 use crate::error::HtsError;
 use crate::import::{BundleImportBackend, ImportStats};
 use crate::string_search::{ResourceSearchRow, ResourceStringSearch, filter_rows};
@@ -50,7 +56,6 @@ pub(crate) type ResolvedMetaMap = HashMap<(String, Option<String>), ResolvedMeta
 pub(crate) type StringOptionMap = HashMap<String, Option<String>>;
 pub(crate) type BoolMap = HashMap<String, bool>;
 pub(crate) use crate::traits::GlobalSupplements;
-pub(crate) type LookupResponseMap = HashMap<String, Arc<LookupResponse>>;
 pub(crate) type ValidateCodeResponseMap = HashMap<String, Arc<ValidateCodeResponse>>;
 
 /// Search metadata using backend-neutral FHIR string matching, then hydrate
@@ -244,6 +249,12 @@ fn count_resources(
 }
 
 impl SqliteTerminologyBackend {
+    /// The cache of the refused-resource index ([`crate::modifiers`]), for
+    /// reading its statement counters.
+    pub fn refused_index_cache(&self) -> Arc<crate::modifiers::RefusedIndexCache> {
+        self.refused_index.clone()
+    }
+
     /// Async wrapper around [`count_resources`] for the per-type search traits.
     pub(super) async fn count_search_matches(
         &self,
@@ -359,6 +370,15 @@ pub(crate) type PlainFtsCache = Arc<concept_index_cache::ConceptIndexCache>;
 #[derive(Clone)]
 pub struct SqliteTerminologyBackend {
     pool: Pool<SqliteConnectionManager>,
+    /// Most rows one evaluation of a ValueSet `compose` may read.
+    pub(crate) max_compose_rows: usize,
+    /// Advanced by every `invalidate_caches`. Part of the key under which a
+    /// request keeps the expansion of a stored value set, so that a write made
+    /// meanwhile is seen.
+    pub(crate) store_generation: Arc<AtomicU64>,
+    /// Most `concept_closure` rows an import may give a code system; see
+    /// [`Self::with_max_closure_rows`].
+    max_closure_rows: usize,
     /// In-process concept index for text-filtered implicit ValueSet expansions.
     ///
     /// Keyed by the implicit ValueSet URL; values are pre-sorted slices of
@@ -431,12 +451,15 @@ pub struct SqliteTerminologyBackend {
     pub(crate) cs_version_for_msg_cache: Arc<RwLock<StringOptionMap>>,
     /// CodeSystem URL → `content` column value (e.g. `Some("fragment")`).
     pub(crate) cs_content_cache: Arc<RwLock<StringOptionMap>>,
+    /// `code_systems.id` → `CodeSystem.hierarchyMeaning`, read by `$subsumes`
+    /// on every request.
+    pub(crate) cs_hierarchy_meaning_cache: Arc<RwLock<StringOptionMap>>,
     /// ValueSet URL → highest stored version (used in error messages).
     pub(crate) vs_version_for_msg_cache: Arc<RwLock<StringOptionMap>>,
     /// `(url, version) → resolved meta` for `resolve_code_system`.
     pub(crate) cs_resolved_meta_cache: Arc<RwLock<ResolvedMetaMap>>,
     /// Cache key → assembled `LookupResponse` for `$lookup`.
-    pub(crate) lookup_response_cache: Arc<RwLock<LookupResponseMap>>,
+    pub(crate) lookup_response_cache: ResponseCache<LookupResponse>,
     /// Cache key → assembled `ValidateCodeResponse` for `ValueSet/$validate-code`.
     ///
     /// Same shape and motivation as `lookup_response_cache`: VC01-03 hammer the
@@ -467,11 +490,20 @@ pub struct SqliteTerminologyBackend {
     /// `resource_json` only to discard everything except `is_empty()`.
     /// Invalidated alongside the other per-instance caches on `import_bundle`.
     pub(crate) cs_exists_cache: Arc<RwLock<BoolMap>>,
+
+    /// The stored resources operations refuse to use (unknown modifier
+    /// extensions or implicit rules), read from the `use_refusal` columns.
+    /// See [`crate::modifiers`].
+    pub(crate) refused_index: Arc<crate::modifiers::RefusedIndexCache>,
     /// The stored global CodeSystem supplements
     /// (`CodeSystemOperations::global_supplements`). `$lookup`, `$expand` and
     /// `$validate-code` all ask for the list on every request, and it only
     /// changes when a CodeSystem is written.
     pub(crate) global_supplements_cache: Arc<RwLock<Option<GlobalSupplements>>>,
+    /// The reserved code spaces of the stored code systems
+    /// (`CodeSystemOperations::reserved_code_spaces`), per version.
+    pub(crate) reserved_code_spaces_cache:
+        Arc<crate::backends::reserved_code_spaces::ReservedCodeSpaceCache>,
 }
 
 impl SqliteTerminologyBackend {
@@ -578,8 +610,16 @@ impl SqliteTerminologyBackend {
             schema::migrate_search_columns(&conn).map_err(|e| {
                 HtsError::StorageError(format!("Failed to apply search column migration: {e}"))
             })?;
+            // Before the closure migration, which rebuilds the closures of the
+            // code systems this gives new edges.
+            schema::migrate_property_hierarchy(&mut conn).map_err(|e| {
+                HtsError::StorageError(format!("Failed to apply property hierarchy migration: {e}"))
+            })?;
             schema::migrate_concept_closure(&conn).map_err(|e| {
                 HtsError::StorageError(format!("Failed to apply concept closure migration: {e}"))
+            })?;
+            schema::ensure_code_case_index(&conn).map_err(|e| {
+                HtsError::StorageError(format!("Failed to create the code case index: {e}"))
             })?;
             // Drop legacy column-level UNIQUE on code_systems.url so multi-version
             // CodeSystems can share a canonical URL. Idempotent — no-op when the
@@ -625,6 +665,9 @@ impl SqliteTerminologyBackend {
                     "Failed to apply SNOMED CT edition version migration: {e}"
                 ))
             })?;
+            // After every migration that rebuilds a resource table.
+            use_refusal::migrate(&conn)?;
+            translate_store::migrate(&conn)?;
 
             // FTS prebuild + index pre-warm. Skipped when `prebuild_fts` is
             // false (server startup path): bootstrap re-imports run first and
@@ -676,6 +719,9 @@ impl SqliteTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
+            max_closure_rows: MAX_CLOSURE_ROWS,
             implicit_index,
             bg_index_pending: Arc::new(Mutex::new(HashSet::new())),
             implicit_fill_queue: Arc::default(),
@@ -688,13 +734,16 @@ impl SqliteTerminologyBackend {
             cs_concept_inactive_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_content_cache: Arc::new(RwLock::new(HashMap::new())),
+            cs_hierarchy_meaning_cache: Arc::new(RwLock::new(HashMap::new())),
             vs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
-            lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            lookup_response_cache: response_cache(code_system::LOOKUP_RESPONSE_CACHE_MAX),
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
         })
     }
 
@@ -717,8 +766,8 @@ impl SqliteTerminologyBackend {
     /// requests. It:
     ///
     /// 1. Rebuilds any concept closures that bootstrap re-imports invalidated.
-    ///    `migrate_concept_closure` only touches systems that have hierarchy
-    ///    edges but no closure rows, so unchanged systems cost nothing while a
+    ///    `migrate_concept_closure` only touches systems that have concepts
+    ///    but no closure rows, so unchanged systems cost nothing while a
     ///    re-imported SNOMED/LOINC system is rebuilt.
     /// 2. Incrementally builds the `concepts_fts` index for any system not yet
     ///    recorded in `concepts_fts_built` (missing or invalidated by a
@@ -730,9 +779,11 @@ impl SqliteTerminologyBackend {
     /// # Errors
     ///
     /// Returns [`HtsError::StorageError`] if a pooled connection cannot be
-    /// acquired or the closure rebuild fails. FTS/index pre-warm failures are
+    /// acquired or the closure rebuild fails. A code system left without a
+    /// closure for its size is in the result: the server can start, an import
+    /// must report it. FTS/index pre-warm failures are
     /// non-fatal (logged via the underlying helpers) and do not error.
-    pub fn finalize_after_bootstrap(&self) -> Result<(), HtsError> {
+    pub fn finalize_after_bootstrap(&self) -> Result<ClosureRebuild, HtsError> {
         let conn = self
             .pool
             .get()
@@ -740,9 +791,10 @@ impl SqliteTerminologyBackend {
 
         // Rebuild closures wiped by bootstrap re-import (idempotent — only
         // systems missing closure rows are recomputed).
-        schema::migrate_concept_closure(&conn).map_err(|e| {
-            HtsError::StorageError(format!("Failed to rebuild concept closure: {e}"))
-        })?;
+        let closures = schema::migrate_concept_closure_within(&conn, self.max_closure_rows)
+            .map_err(|e| {
+                HtsError::StorageError(format!("Failed to rebuild concept closure: {e}"))
+            })?;
 
         // Incrementally (re)build FTS for exactly the systems whose index is
         // missing or was invalidated by a bootstrap re-import — NOT a blanket
@@ -763,7 +815,7 @@ impl SqliteTerminologyBackend {
         value_set::reconcile_implicit_cache_at_startup(&conn);
         value_set::prebuild_implicit_index(&conn, &self.implicit_index);
         value_set::prebuild_inline_compose_index(&conn, &self.inline_compose_index);
-        Ok(())
+        Ok(closures)
     }
 
     /// Open an **in-memory** SQLite database (useful for tests).
@@ -772,7 +824,6 @@ impl SqliteTerminologyBackend {
     #[allow(dead_code)]
     pub fn in_memory() -> Result<Self, HtsError> {
         // Use a shared-cache URI so all pool connections share the same in-memory DB.
-        use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let uri = format!("file:hts_mem_{id}?mode=memory&cache=shared");
@@ -798,6 +849,9 @@ impl SqliteTerminologyBackend {
                 HtsError::StorageError(format!(
                     "Failed to apply in-memory search column migration: {e}"
                 ))
+            })?;
+            schema::ensure_code_case_index(&conn).map_err(|e| {
+                HtsError::StorageError(format!("Failed to create the code case index: {e}"))
             })?;
             schema::migrate_code_systems_drop_url_unique(&mut conn).map_err(|e| {
                 HtsError::StorageError(format!(
@@ -833,10 +887,16 @@ impl SqliteTerminologyBackend {
                     "Failed to apply SNOMED CT edition version migration: {e}"
                 ))
             })?;
+            // After every migration that rebuilds a resource table.
+            use_refusal::migrate(&conn)?;
+            translate_store::migrate(&conn)?;
         }
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
+            max_closure_rows: MAX_CLOSURE_ROWS,
             implicit_index: Arc::default(),
             bg_index_pending: Arc::new(Mutex::new(HashSet::new())),
             implicit_fill_queue: Arc::default(),
@@ -849,14 +909,34 @@ impl SqliteTerminologyBackend {
             cs_concept_inactive_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_content_cache: Arc::new(RwLock::new(HashMap::new())),
+            cs_hierarchy_meaning_cache: Arc::new(RwLock::new(HashMap::new())),
             vs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
-            lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            lookup_response_cache: response_cache(code_system::LOOKUP_RESPONSE_CACHE_MAX),
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
         })
+    }
+
+    /// Sets how many rows one evaluation of a ValueSet `compose` may read
+    /// (`HTS_MAX_COMPOSE_ROWS`). The default is
+    /// [`DEFAULT_MAX_COMPOSE_ROWS`](crate::config::DEFAULT_MAX_COMPOSE_ROWS).
+    pub fn with_max_compose_rows(mut self, rows: usize) -> Self {
+        self.max_compose_rows = rows;
+        self
+    }
+
+    /// Replaces how many `concept_closure` rows an import, the finalization of
+    /// one, or a REST write may give a code system before it is refused with
+    /// [`HtsError::TooCostly`]. The default is 200,000,000. A REST write never
+    /// gets more than 1,000,000.
+    pub fn with_max_closure_rows(mut self, rows: usize) -> Self {
+        self.max_closure_rows = rows;
+        self
     }
 
     /// Borrow the underlying r2d2 connection pool.
@@ -1066,6 +1146,12 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         let Self {
             // Not a cache: the connection pool itself.
             pool: _,
+            // Not a cache: a configured limit.
+            max_compose_rows: _,
+            // Not a cache: advanced below.
+            store_generation,
+            // Not a cache: a limit.
+            max_closure_rows: _,
             // Not a cache: a dedup guard for in-flight background index builds.
             // Clearing it would permit duplicate populate threads, not fresher
             // data — the threads it guards write to caches that this method is
@@ -1085,14 +1171,18 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_concept_inactive_cache,
             cs_version_for_msg_cache,
             cs_content_cache,
+            cs_hierarchy_meaning_cache,
             vs_version_for_msg_cache,
             cs_resolved_meta_cache,
             lookup_response_cache,
             validate_code_response_cache,
             cs_version_for_url_cache,
             cs_exists_cache,
+            refused_index,
             global_supplements_cache,
+            reserved_code_spaces_cache,
         } = self;
+        store_generation.fetch_add(1, Ordering::SeqCst);
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
         // cache is already unusable, and failing a write because some unrelated
@@ -1108,6 +1198,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         inline_compose_index.clear();
         property_result_cache.clear();
         plain_fts_cache.clear();
+        refused_index.clear();
 
         clear!(
             cs_abstract_prop_cache,
@@ -1116,6 +1207,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_concept_inactive_cache,
             cs_version_for_msg_cache,
             cs_content_cache,
+            cs_hierarchy_meaning_cache,
             vs_version_for_msg_cache,
             cs_resolved_meta_cache,
             lookup_response_cache,
@@ -1127,6 +1219,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         if let Ok(mut guard) = global_supplements_cache.write() {
             *guard = None;
         }
+        reserved_code_spaces_cache.clear();
 
         // Process-global caches shared by every backend instance in this
         // process. CodeSystem writes and deletes already drop these on the
@@ -1134,11 +1227,16 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         // regardless of which resource type was written, and both are cheap.
         invalidate_cs_id_cache();
         invalidate_cs_language_cache();
+        code_case::invalidate_case_cache();
     }
 }
 
 #[async_trait]
 impl BundleImportBackend for SqliteTerminologyBackend {
+    fn max_closure_rows(&self) -> usize {
+        self.max_closure_rows
+    }
+
     /// Parse a FHIR Bundle from raw JSON bytes and insert all contained
     /// terminology resources into SQLite.
     ///
@@ -1151,10 +1249,11 @@ impl BundleImportBackend for SqliteTerminologyBackend {
         data: &[u8],
     ) -> Result<ImportStats, HtsError> {
         let pool = self.pool.clone();
+        let max_closure_rows = self.max_closure_rows;
         let data_vec = data.to_vec();
 
         let result = tokio::task::spawn_blocking(move || {
-            crate::import::fhir_bundle::import_bundle_sync(&pool, &data_vec)
+            crate::import::fhir_bundle::import_bundle_sync(&pool, &data_vec, max_closure_rows)
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?;
@@ -1173,9 +1272,10 @@ impl BundleImportBackend for SqliteTerminologyBackend {
         parsed: crate::import::bundle_parser::ParsedBundle,
     ) -> Result<ImportStats, HtsError> {
         let pool = self.pool.clone();
+        let max_closure_rows = self.max_closure_rows;
 
         let result = tokio::task::spawn_blocking(move || {
-            crate::import::fhir_bundle::import_parsed_sync(&pool, &parsed)
+            crate::import::fhir_bundle::import_parsed_sync(&pool, &parsed, max_closure_rows)
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?;
@@ -1190,23 +1290,26 @@ impl BundleImportBackend for SqliteTerminologyBackend {
     /// Rebuild closures for systems left with hierarchy but none, on a blocking
     /// thread — the build is a recursive SQL walk that can take tens of seconds
     /// for a large system.
-    async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
+    async fn rebuild_closures(&self) -> Result<ClosureRebuild, HtsError> {
         let pool = self.pool.clone();
-        let rebuilt = tokio::task::spawn_blocking(move || -> Result<usize, HtsError> {
+        let max_closure_rows = self.max_closure_rows;
+        let outcome = tokio::task::spawn_blocking(move || -> Result<ClosureRebuild, HtsError> {
             let conn = pool.get().map_err(|e| {
                 HtsError::StorageError(format!("Failed to acquire connection: {e}"))
             })?;
-            schema::migrate_concept_closure(&conn).map_err(|e| {
+            schema::migrate_concept_closure_within(&conn, max_closure_rows).map_err(|e| {
                 HtsError::StorageError(format!("Failed to rebuild concept closure: {e}"))
             })
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
-        if rebuilt > 0 {
+        // An answer from the closure-less state, or one that must now be
+        // refused, may be sitting in the caches.
+        if outcome.changed_answers() {
             self.invalidate_caches();
         }
-        Ok(rebuilt)
+        Ok(outcome)
     }
 
     async fn code_system_has_concepts(

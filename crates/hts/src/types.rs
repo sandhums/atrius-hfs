@@ -5,6 +5,7 @@
 //! `$translate`, and `$closure`.
 #![allow(dead_code)]
 
+use crate::error::HtsError;
 use serde::{Deserialize, Serialize};
 
 // ─── Shared helpers ────────────────────────────────────────────────────────────
@@ -101,6 +102,11 @@ pub struct LookupResponse {
     pub definition: Option<String>,
     pub properties: Vec<PropertyValue>,
     pub designations: Vec<DesignationValue>,
+    /// Whether the concept is not selectable (abstract): it has the
+    /// `notSelectable` property with the value true. Known whether or not
+    /// `properties` was asked to hold that property.
+    #[serde(default)]
+    pub not_selectable: bool,
 }
 
 // ─── $validate-code ───────────────────────────────────────────────────────────
@@ -404,15 +410,27 @@ pub struct ExpandRequest {
     pub count: Option<u32>,
     /// Zero-based offset for pagination.
     pub offset: Option<u32>,
-    /// Server-side ceiling: if the full (unfiltered) expansion exceeds this
-    /// value the backend returns `HtsError::TooCostly`. `None` means no limit.
+    /// Leave inactive codes out of the expansion (`activeOnly=true`, or a
+    /// compose with `inactive = false`). The codes are left out of the
+    /// expansion itself, so `total` does not count them and `count` / `offset`
+    /// page through what remains.
+    #[serde(default)]
+    pub active_only: bool,
+    /// Leave abstract (`notSelectable`) codes out of the expansion
+    /// (`excludeNotForUI=true`), with the same effect on `total` and paging
+    /// as [`Self::active_only`].
+    #[serde(default)]
+    pub exclude_not_for_ui: bool,
+    /// Server-side ceiling on the codes that `filter` leaves; see
+    /// [`Self::check_expansion_size`]. `None` means no limit.
     #[serde(skip)]
     pub max_expansion_size: Option<u32>,
     /// The server's configured expansion limit, which the per-request
     /// `max_expansion_size` may exceed up to the ceiling. A backend that
-    /// persists derived expansions keeps only sets no larger than this, so a
-    /// caller cannot raise what is written to disk. `None` falls back to
-    /// `max_expansion_size`.
+    /// persists derived expansions keeps only sets no larger than this, and
+    /// PostgreSQL derives from it how many concepts one expansion may load, so
+    /// a caller cannot raise what is written to disk or held in memory. `None`
+    /// falls back to `max_expansion_size`.
     #[serde(skip)]
     pub persisted_expansion_limit: Option<u32>,
     /// Point-in-time date for evaluation (ISO-8601).
@@ -465,6 +483,30 @@ pub struct ExpandRequest {
     pub default_value_set_versions: std::collections::HashMap<String, String>,
 }
 
+impl ExpandRequest {
+    /// Refuses, with `HtsError::ExpansionTooCostly`, an answer that would return more
+    /// than `max_expansion_size` codes. `total` counts the codes that `filter`
+    /// leaves, before `count` and `offset`.
+    ///
+    /// A flat request with a `count` is not refused, because its answer is one
+    /// page. A `tree` ignores `count` and always is.
+    ///
+    /// Call this on every path that answers, cached results included: a cache
+    /// holds what earlier requests left, and those may have asked for a page.
+    pub(crate) fn check_expansion_size(&self, total: usize, tree: bool) -> Result<(), HtsError> {
+        match self.max_expansion_size {
+            Some(limit) if (tree || self.count.is_none()) && total as u64 > u64::from(limit) => {
+                Err(HtsError::expansion_too_costly(
+                    "ValueSet expansion",
+                    total,
+                    limit,
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Response from `ValueSet/$expand`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExpandResponse {
@@ -481,44 +523,107 @@ pub struct ExpandResponse {
 // ─── $translate ───────────────────────────────────────────────────────────────
 
 /// A single translation match returned by `ConceptMap/$translate`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TranslationMatch {
-    /// FHIR equivalence code (e.g. "equivalent", "wider", "narrower").
+    /// The relationship the map states, in the vocabulary the map was written
+    /// in: an R4 `equivalence` code (`wider`, `relatedto`, …) or an R5
+    /// `relationship` code (`source-is-narrower-than-target`, …). Empty when
+    /// the map states none (a `noMap` match, an `unmapped` without one). The
+    /// response converts it to the vocabulary of the FHIR version served.
     pub equivalence: String,
+    /// The target side of the mapping. `concept_code` is empty in a `noMap`
+    /// match.
     pub concept_system: String,
     pub concept_code: String,
     pub concept_display: Option<String>,
-    /// Reference to the source of the mapping (ConceptMap URL).
+    /// The version of the target code system the map's group names, if any.
+    #[serde(default)]
+    pub concept_version: Option<String>,
+    /// URL of the ConceptMap the translation entered. With an
+    /// `unmapped.mode = other-map` delegation this is the delegating map.
     pub source: Option<String>,
     /// Optional ConceptMap version, used to build the `originMap` canonical
     /// reference (`url|version`) in the response.
     #[serde(default)]
     pub map_version: Option<String>,
-    /// The source-side Coding of this mapping. Populated for reverse
-    /// translations so the response can include a `source` part identifying
-    /// the original code that was reverse-mapped from.
+    /// The source side of the mapping: the concept that was translated, or
+    /// in a reverse translation the concept that maps to the one asked for.
     #[serde(default)]
     pub source_system: Option<String>,
     #[serde(default)]
     pub source_code: Option<String>,
+    /// The version of the source code system the map's group names, if any.
+    #[serde(default)]
+    pub source_version: Option<String>,
+    /// The map states that the source concept has no mapping (R5 `noMap`, an
+    /// R4 `unmatched` target). Such a match has no concept and is not a
+    /// translation.
+    #[serde(default)]
+    pub no_map: bool,
+    /// The map's comment on the source concept.
+    #[serde(default)]
+    pub source_comment: Option<String>,
+    /// The map's comment on this target.
+    #[serde(default)]
+    pub target_comment: Option<String>,
+    /// Set when the target could not be checked against its code system or
+    /// against the requested target scope.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// `target.dependsOn` entries, in the stored form (`attribute` and a
+    /// `value[x]`).
+    #[serde(default)]
+    pub depends_on: Vec<serde_json::Value>,
+    /// `target.product` entries, in the stored form.
+    #[serde(default)]
+    pub product: Vec<serde_json::Value>,
+    /// The maps (`url|version`) an `unmapped.mode = other-map` delegation
+    /// went through to reach this match, in order; empty when the map the
+    /// translation entered states it itself.
+    #[serde(default)]
+    pub via: Vec<String>,
 }
 
-/// Request for `ConceptMap/$translate`.
+impl TranslationMatch {
+    /// Whether this match counts towards `result = true`: it has a concept
+    /// and the map does not say the two are unrelated.
+    pub fn is_translation(&self) -> bool {
+        !self.no_map
+            && !matches!(
+                self.equivalence.as_str(),
+                "not-related-to" | "disjoint" | "unmatched"
+            )
+    }
+}
+
+/// Request for `ConceptMap/$translate`: one concept to translate.
 ///
-/// Supports both R4 parameter names (`code`, `system`) and R5 names
-/// (`sourceCode`, `sourceSystem`, `targetCode`, `targetSystem`).
+/// Forward: `system` + `code` name the source concept and `target_system`
+/// the code system wanted. Reverse, the R5 way: `target_code` +
+/// `target_system` name the target concept and `system` the code system the
+/// answers come from. Reverse, the R4 way: `reverse = true`, `system` + `code`
+/// name the target concept and `target_system` the code system the answers
+/// come from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TranslateRequest {
-    /// ConceptMap canonical URL (optional; if absent, all maps are searched).
+    /// ConceptMap canonical URL (optional; if absent, the maps that go from
+    /// the concept's code system are searched).
     pub url: Option<String>,
+    /// The version of the map named by `url` (`conceptMapVersion`).
+    #[serde(default)]
+    pub concept_map_version: Option<String>,
     /// Source code system URL (R4 `system` / R5 `sourceSystem`).
     pub system: Option<String>,
     /// Source code to translate (R4 `code` / R5 `sourceCode`).
     /// Empty string when reverse mode is driven by `target_code` instead.
     pub code: String,
-    /// Source value set URL.
+    /// The version of the code system of the concept that is named.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Value set the source concept has to be in (R4 `source`, R5
+    /// `sourceScope`).
     pub source: Option<String>,
-    /// Target value set URL.
+    /// Value set the targets have to be in (R4 `target`, R5 `targetScope`).
     pub target: Option<String>,
     /// Target code system URL.
     pub target_system: Option<String>,
@@ -534,13 +639,110 @@ pub struct TranslateRequest {
     pub date: Option<String>,
 }
 
-/// Response from `ConceptMap/$translate`.
+/// Why a ConceptMap gave no translation; one `issues` entry of the response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranslateIssue {
+    /// `TRANSLATE_CONCEPTMAP_*`, sent as the `operationoutcome-message-id`
+    /// extension.
+    pub message_id: String,
+    /// The FHIR issue type (`not-found`, `business-rule`).
+    pub code: String,
+    /// The `tx-issue-type` code (`not-found`, `not-in-vs`, `code-rule`).
+    pub tx_issue_type: String,
+    pub text: String,
+}
+
+/// Response from `ConceptMap/$translate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TranslateResponse {
-    /// `true` if at least one match was found.
+    /// `true` if at least one match is a translation
+    /// ([`TranslationMatch::is_translation`]).
     pub result: bool,
     pub message: Option<String>,
     pub matches: Vec<TranslationMatch>,
+    /// Why the map the request named gave no translation.
+    #[serde(default)]
+    pub issues: Vec<TranslateIssue>,
+    /// One entry for each target code that is not valid in its code system.
+    #[serde(default)]
+    pub errors: Vec<String>,
+    /// The maps (`url|version`) other than the one a match names as its
+    /// origin that a returned match came through (`unmapped.mode =
+    /// other-map`).
+    #[serde(default)]
+    pub used_concept_maps: Vec<String>,
+}
+
+/// What `$translate` reads from storage to find the maps that apply.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MapGroupQuery {
+    /// Only the map with this URL; then every group of it is returned.
+    pub url: Option<String>,
+    /// Without `url`: the code system of the concept to translate. Groups
+    /// with this source (forward) or target (reverse) system are returned.
+    pub system: Option<String>,
+    /// Without `url`: the code system on the other side, if the request
+    /// names one.
+    pub other_system: Option<String>,
+    /// Match `system` against the target side of the groups.
+    pub reverse: bool,
+    /// Only maps whose `date` is not after this.
+    pub date: Option<String>,
+}
+
+/// A stored ConceptMap as `$translate` sees it: what identifies it, its
+/// scopes and its groups, without the elements.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StoredMap {
+    /// The storage id (`concept_maps.id`).
+    pub id: String,
+    pub url: String,
+    pub version: Option<String>,
+    /// `sourceScope[x]` (R4 `source[x]`).
+    pub source_scope: Option<String>,
+    /// `targetScope[x]` (R4 `target[x]`).
+    pub target_scope: Option<String>,
+    pub authority_rank: Option<i32>,
+    /// The groups that matched the query.
+    pub groups: Vec<StoredMapGroup>,
+}
+
+/// One group of a [`StoredMap`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StoredMapGroup {
+    pub source_system: String,
+    pub target_system: String,
+    pub source_version: Option<String>,
+    pub target_version: Option<String>,
+    /// `group.unmapped` as the importer stored it (JSON text).
+    pub unmapped: Option<String>,
+}
+
+/// One row of `concept_map_elements`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StoredMapElement {
+    /// The row id: elements come back in the order the map lists them.
+    pub seq: i64,
+    pub map_id: String,
+    pub source_system: String,
+    pub source_code: String,
+    pub target_system: String,
+    pub target_code: String,
+    pub equivalence: String,
+    /// See [`crate::import::bundle_parser::ParsedMapElement::extra`].
+    pub extra: Option<String>,
+}
+
+/// Which of a list of codes a code system has. See
+/// [`crate::traits::CodeSystemOperations::concept_codes_present`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CodesPresent {
+    /// Whether the code system (at the version asked for) is stored.
+    pub system_known: bool,
+    /// `CodeSystem.content` of the row that answered.
+    pub content: Option<String>,
+    /// The codes, of those asked about, that the code system lists.
+    pub present: std::collections::HashSet<String>,
 }
 
 // ─── Search ───────────────────────────────────────────────────────────────────

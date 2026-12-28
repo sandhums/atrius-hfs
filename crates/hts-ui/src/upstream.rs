@@ -3036,8 +3036,8 @@ impl ConceptMapSummary {
 }
 
 /// Direction the operator submitted on the Translate tab. Governs which
-/// FHIR parameters the wire body carries and whether `reverse=true` is
-/// attached (hts-details.md §`$translate`).
+/// FHIR parameters the wire body carries: the source concept forward, the
+/// target concept (`targetCode`) in reverse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TranslateDirection {
     #[default]
@@ -3121,8 +3121,8 @@ impl MappingKind {
 ///
 /// The `mapping_value` string is the concrete `equivalence` / `relationship`
 /// value HTS returned (e.g. `equivalent`, `wider`, `related-to`, ...) —
-/// the template renders it as a compact code chip. `origin` is the
-/// `originMap` URI in forward mode and the `source` URI in reverse mode.
+/// the template renders it as a compact code chip. `origin` is the map the
+/// match came from: `originMap`, or the R4 `source`.
 #[derive(Clone, Debug, Default)]
 pub struct TranslateMatch {
     pub code: String,
@@ -3130,6 +3130,27 @@ pub struct TranslateMatch {
     pub display: Option<String>,
     pub mapping_value: Option<String>,
     pub origin: Option<String>,
+    /// The match's `sourceConcept`: the source side of the mapping.
+    pub source_code: Option<String>,
+    pub source_system: Option<String>,
+}
+
+impl TranslateMatch {
+    /// The row to show for a translation asked in `direction`. A match
+    /// states a mapping the way the map has it, `concept` being its target
+    /// side. Asked in reverse, the operator named that target, and the
+    /// answer is the source side (`sourceConcept`): it takes the row's code
+    /// and system. A response without `sourceConcept` is shown as it came.
+    fn answering(mut self, direction: TranslateDirection) -> Self {
+        if direction == TranslateDirection::Reverse
+            && let Some(code) = self.source_code.clone()
+        {
+            self.code = code;
+            self.system = self.source_system.clone().unwrap_or_default();
+            self.display = None;
+        }
+        self
+    }
 }
 
 /// Parsed shape of the `Parameters` response (§7.5). `raw_body` is the
@@ -3228,8 +3249,9 @@ impl UpstreamClient {
     /// Parameter emission:
     /// - Forward: `code` (valueCode), `system` (valueUri), optional
     ///   `display` (valueString).
-    /// - Reverse: `targetCode` (valueCode) plus `reverse=true` (valueBoolean)
-    ///   per hts-details.md §`$translate` "Explicit reverse mode".
+    /// - Reverse: `targetCode` (valueCode), which is what asks HTS for the
+    ///   concepts that map to it. `reverse` is not sent: it is an R4
+    ///   parameter that an R5 HTS refuses.
     /// - Both: optional `targetSystem` (valueUri), `source` (valueUri —
     ///   source ValueSet), `target` (valueUri — target ValueSet), `date`
     ///   (valueDateTime).
@@ -3255,7 +3277,6 @@ impl UpstreamClient {
                 }
             }
             TranslateDirection::Reverse => {
-                parameters.push(json!({"name": "reverse", "valueBoolean": true}));
                 if let Some(v) = params.target_code.as_deref().and_then(non_empty_str) {
                     parameters.push(json!({"name": "targetCode", "valueCode": v}));
                 }
@@ -3306,7 +3327,7 @@ impl UpstreamClient {
                         if out.mapping_kind == MappingKind::Unknown {
                             out.mapping_kind = kind;
                         }
-                        out.matches.push(mat);
+                        out.matches.push(mat.answering(params.direction));
                     }
                 }
                 _ => {}
@@ -3343,7 +3364,6 @@ impl UpstreamClient {
                 }
             }
             TranslateDirection::Reverse => {
-                parameters.push(json!({"name": "reverse", "valueBoolean": true}));
                 if let Some(v) = params.target_code.as_deref().and_then(non_empty_str) {
                     parameters.push(json!({"name": "targetCode", "valueCode": v}));
                 }
@@ -3390,7 +3410,7 @@ impl UpstreamClient {
                         if out.mapping_kind == MappingKind::Unknown {
                             out.mapping_kind = kind;
                         }
-                        out.matches.push(mat);
+                        out.matches.push(mat.answering(params.direction));
                     }
                 }
                 _ => {}
@@ -3449,38 +3469,30 @@ fn parse_translate_match(param: &Value) -> Option<(TranslateMatch, MappingKind)>
                     mat.display = display;
                 }
             }
-            // Forward mode: HTS attaches an `originMap` part. The backend emits
-            // it as **valueCanonical** (`crates/hts/src/operations/translate.rs`
-            // builds `{"name":"originMap","valueCanonical": canonical}`); an
-            // earlier revision here read only `valueUri`, so the Origin column
-            // was silently always empty against a real server. Accept the
-            // canonical spelling first and keep `valueUri` as a tolerant
-            // fallback for non-HTS upstreams.
-            "originMap" => {
+            // The map the match came from: `originMap` (valueCanonical). An
+            // R4 server names it `source` as well; that is read only when
+            // there is no `originMap`. `valueUri` is accepted for upstreams
+            // that type it so.
+            "originMap" | "source" => {
                 let mut v = value_obj_str(part, "valueCanonical").to_owned();
                 if v.is_empty() {
                     v = value_obj_str(part, "valueUri").to_owned();
                 }
-                if !v.is_empty() {
+                if !v.is_empty() && (name == "originMap" || mat.origin.is_none()) {
                     mat.origin = Some(v);
                 }
             }
-            // Reverse mode: HTS attaches a `source` part. The backend emits a
-            // **valueCoding** (`{"system":…,"code":…}`), not a bare URI, so read
-            // the coding's system and fall back to `valueUri` for tolerance.
-            "source" => {
-                let mut v = value_obj_str(part, "valueUri").to_owned();
-                if v.is_empty() {
-                    if let Some(c) = part.get("valueCoding").and_then(|c| c.as_object()) {
-                        v = c
-                            .get("system")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_owned();
-                    }
-                }
-                if !v.is_empty() && mat.origin.is_none() {
-                    mat.origin = Some(v);
+            "sourceConcept" => {
+                if let Some(coding) = part.get("valueCoding") {
+                    let text = |key: &str| {
+                        coding
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned)
+                    };
+                    mat.source_code = text("code");
+                    mat.source_system = text("system");
                 }
             }
             _ => {}
@@ -3808,6 +3820,10 @@ impl UpstreamClient {
                 }
                 if !params.system.is_empty() {
                     parameters.push(json!({"name": "system", "valueUri": params.system.clone()}));
+                } else if !params.code.is_empty() {
+                    // A code with no system is refused (400) unless the
+                    // server is asked to take the system from the value set.
+                    parameters.push(json!({"name": "inferSystem", "valueBoolean": true}));
                 }
                 if let Some(v) = trim_opt(params.system_version.clone()) {
                     parameters.push(json!({"name": "systemVersion", "valueString": v}));
@@ -4044,8 +4060,13 @@ pub struct ImportResult {
     /// URL the request was sent to, for the "Request URL" line in
     /// the status partial (matches the workbench pattern from §7.3).
     pub request_url: String,
-    /// Pretty-printed raw response body. Empty on 413.
+    /// Pretty-printed raw response body; as received when it is not JSON.
+    /// Usually empty on 413.
     pub raw_body: String,
+    /// HTTP status of a 4xx answer whose body is not JSON, such as the empty
+    /// 408 of the HTS timeout layer. The status is then all the UI can
+    /// explain. `None` for every other answer.
+    pub unexplained_status: Option<u16>,
 }
 
 impl UpstreamClient {
@@ -4101,23 +4122,35 @@ impl UpstreamClient {
                 outcome: None,
                 request_url: url,
                 raw_body: raw,
+                unexplained_status: None,
             });
         }
 
-        // 5xx (and anything else outside the handled 200/207/400/413
-        // matrix) surfaces through the standard error path so the
+        // 5xx surfaces through the standard error path so the
         // degraded banner catches it.
         if status_u16 >= 500 {
             let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
             return Err(status_to_error("import", &url, status_u16, &parsed));
         }
 
-        // 400, and 401 from an HTS whose `HTS_API_TOKEN` the request
-        // lacked — body is an OperationOutcome per HTS's error mapping.
+        // Any other 4xx — 400, 401 from an HTS whose `HTS_API_TOKEN` the
+        // request lacked, 422 for a hierarchy too large to index — body is an OperationOutcome per HTS's error mapping.
         // Parse loosely so a body that isn't quite an OO still surfaces
         // a rejection state (never a 5xx-shaped panic).
-        if status_u16 == 400 || status_u16 == 401 {
-            let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+        if status_u16 >= 400 {
+            let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                // Not from HTS's error mapping: the timeout layer or a proxy.
+                // Keep the body as received and report the status.
+                return Ok(ImportResult {
+                    status: ImportStatus::Rejected,
+                    counts: None,
+                    issues: Vec::new(),
+                    outcome: None,
+                    request_url: url,
+                    raw_body: raw,
+                    unexplained_status: Some(status_u16),
+                });
+            };
             let outcome = if parsed
                 .get("resourceType")
                 .and_then(|v| v.as_str())
@@ -4137,6 +4170,7 @@ impl UpstreamClient {
                 outcome,
                 request_url: url,
                 raw_body: pretty,
+                unexplained_status: None,
             });
         }
 
@@ -4154,6 +4188,7 @@ impl UpstreamClient {
                     outcome: Some(OutcomeView::invalid_input(err.to_string())),
                     request_url: url,
                     raw_body: raw,
+                    unexplained_status: None,
                 });
             }
         };
@@ -4180,6 +4215,7 @@ impl UpstreamClient {
             outcome: None,
             request_url: url,
             raw_body: pretty,
+            unexplained_status: None,
         })
     }
 }
