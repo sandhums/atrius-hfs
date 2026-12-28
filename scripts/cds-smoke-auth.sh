@@ -99,6 +99,10 @@ cds_smoke_password_grant() {
 cds_smoke_exchange_token() {
   local scopes="$1"
   local resp
+  local -a aud=()
+  if [[ -n "${CDS_SMOKE_HFS_AUDIENCE:-}" ]]; then
+    aud=(--data-urlencode "audience=${CDS_SMOKE_HFS_AUDIENCE}")
+  fi
   resp="$(curl -skS -X POST "$CDS_SMOKE_TOKEN_URL" \
     -H 'Content-Type: application/x-www-form-urlencoded' \
     --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
@@ -107,7 +111,7 @@ cds_smoke_exchange_token() {
     --data-urlencode "subject_token=${CDS_SMOKE_SESSION_TOKEN_VALUE}" \
     --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:access_token" \
     --data-urlencode "requested_token_type=urn:ietf:params:oauth:token-type:access_token" \
-    --data-urlencode "audience=${CDS_SMOKE_HFS_AUDIENCE}" \
+    "${aud[@]}" \
     --data-urlencode "scope=${scopes}" 2>&1)" || {
     echo "cds-smoke-auth: token exchange failed" >&2
     echo "$resp" >&2
@@ -123,6 +127,30 @@ cds_smoke_exchange_token() {
   fi
 }
 
+# Exchange again for one service. cds-server refuses any user/ scope outside
+# that service's fhirScopes, so the smoke cannot reuse one broad token.
+cds_smoke_exchange_for_service() {
+  local svc="$1"
+  if [[ "${CDS_SMOKE_SKIP_AUTH:-0}" == "1" ]]; then
+    return 0
+  fi
+  local scopes
+  scopes="$(cds_smoke_service_scopes "$svc")" || return 1
+  cds_smoke_exchange_token "openid ${scopes}"
+}
+
+cds_smoke_service_scopes() {
+  local svc="$1"
+  local jwt discovery
+  jwt="$(cds_smoke_sign_jwt "${CDS_SERVER_URL%/}/cds-services")" || return 1
+  discovery="$(curl -sS -H "Authorization: Bearer ${jwt}" "${CDS_SERVER_URL%/}/cds-services")" || return 1
+  printf '%s' "$discovery" | jq -r --arg id "$svc" '
+    .services[] | select(.id == $id)
+    | (.extension["https://atrius.in/fhir/cds-hooks/extension/fhir-scopes"] // [])
+    | join(" ")
+  '
+}
+
 cds_smoke_auth_init() {
   CLINICAL="${CLINICAL_HFS_URL:-http://127.0.0.1:8082}"
   clinical="${CLINICAL%/}"
@@ -136,7 +164,7 @@ cds_smoke_auth_init() {
   CDS_SMOKE_BFF_CLIENT_SECRET="${CDS_SMOKE_BFF_CLIENT_SECRET:-atrius-clinical-bff-secret}"
   CDS_SMOKE_USERNAME="${CDS_SMOKE_USERNAME:-dr.demo}"
   CDS_SMOKE_PASSWORD="${CDS_SMOKE_PASSWORD:-demo}"
-  CDS_SMOKE_HFS_AUDIENCE="${CDS_SMOKE_HFS_AUDIENCE:-hfs-api}"
+  CDS_SMOKE_HFS_AUDIENCE="${CDS_SMOKE_HFS_AUDIENCE-hfs-api}"
   CDS_SMOKE_SCOPE="${CDS_SMOKE_SCOPE:-openid user/Patient.rs user/Observation.rs user/Condition.rs user/Encounter.rs user/Procedure.rs user/Medication.rs user/MedicationRequest.rs user/ServiceRequest.rs user/QuestionnaireResponse.rs user/DiagnosticReport.rs user/MedicationAdministration.rs user/Task.rs user/Immunization.rs}"
   CDS_SMOKE_SUBJECT="${CDS_SMOKE_SUBJECT:-Practitioner/dr-patel}"
   CDS_SMOKE_ACCESS_TOKEN=""

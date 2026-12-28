@@ -47,7 +47,8 @@ cds="${CDS%/}"
 clinical="${CLINICAL%/}"
 PASS=0
 FAIL=0
-APPLY_DURATIONS=()
+APPLY_DURATIONS_FILE="$(mktemp)"
+trap 'rm -f "$APPLY_DURATIONS_FILE"' EXIT
 
 cds_smoke_auth_init || {
   echo "FATAL: could not obtain clinical HFS OAuth token (set CDS_SMOKE_* or CDS_SMOKE_SKIP_AUTH=1)" >&2
@@ -158,6 +159,7 @@ cds_auth_header() { # exact endpoint URL
 invoke() { # service payload
   local svc="$1" payload="$2" tmp code start end dur
   tmp="$(mktemp)"
+  cds_smoke_exchange_for_service "$svc" || return 1
   payload="$(printf '%s' "$payload" | cds_smoke_inject_fhir_auth)"
   local -a hdr=(-H 'Content-Type: application/json')
   local auth_hdr
@@ -170,7 +172,8 @@ invoke() { # service payload
     "${hdr[@]}" -d "$payload")"
   end="$(python3 -c 'import time; print(int(time.time()*1000))')"
   dur=$((end - start))
-  APPLY_DURATIONS+=("$dur")
+  # invoke runs in $(...), so a shell array would be lost. Append to a file.
+  printf '%s\n' "$dur" >> "$APPLY_DURATIONS_FILE"
   if [[ "$code" != "200" ]]; then
     echo "  HTTP $code from $svc (${dur} ms):" >&2
     cat "$tmp" >&2
@@ -451,8 +454,8 @@ resp="$(invoke atrius-discharge-readiness "$(mk_dcr '[]')")"
 check "discharge-readiness: no blockers is silent" '.cards | length == 0' "$resp"
 
 echo
-if [[ "${#APPLY_DURATIONS[@]}" -gt 0 ]]; then
-  p99="$(printf '%s\n' "${APPLY_DURATIONS[@]}" | python3 -c '
+if [[ -s "$APPLY_DURATIONS_FILE" ]]; then
+  p99="$(python3 -c '
 import sys
 vals = sorted(int(x) for x in sys.stdin if x.strip())
 if not vals:
@@ -460,9 +463,10 @@ if not vals:
     raise SystemExit
 idx = min(len(vals) - 1, max(0, int(round(0.99 * (len(vals) - 1)))))
 print(vals[idx])
-')"
-  echo "\$apply duration_ms samples=${#APPLY_DURATIONS[@]} p99=${p99}"
-  echo "Set CDS_INVOKE_BUDGET_MS to 2x this p99 after a JVM warm-up (placeholder until then: 240000)."
+' < "$APPLY_DURATIONS_FILE")"
+  samples="$(wc -l < "$APPLY_DURATIONS_FILE" | tr -d ' ')"
+  echo "\$apply duration_ms samples=${samples} p99=${p99}"
+  echo "Set CDS_INVOKE_BUDGET_MS to 2x this p99 after a JVM warm-up."
 fi
 echo "Atrius CDS services smoke: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
