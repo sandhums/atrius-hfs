@@ -6,58 +6,42 @@
 pub mod schema;
 
 mod closure_table;
+pub(crate) mod code_case;
 mod code_system;
+mod compact_expansion;
 mod concept_map;
+mod expansion_cache;
 pub(crate) mod resource_identity;
+pub(crate) mod translate_store;
+pub(crate) mod use_refusal;
 mod value_set;
 
 use async_trait::async_trait;
 use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::info;
 
+use crate::backends::concept_closure::{
+    ClosureRebuild, MAX_CLOSURE_ROWS, MAX_REST_CLOSURE_ROWS, refusal_of, rest_refusal_of,
+};
+use crate::backends::response_cache::{ResponseCache, response_cache};
 use crate::error::HtsError;
 use crate::import::bundle_parser::{self, ParsedCodeSystem, ParsedConceptMap, ParsedValueSet};
 use crate::import::{BundleImportBackend, ImportStats};
+use crate::slots::{RequestSlots, SLOT_WAIT};
 use crate::string_search::{ResourceSearchRow, ResourceStringSearch, filter_rows};
 use crate::traits::{TerminologyCaches, TerminologyMetadata};
-use crate::types::{
-    ExpansionContains, LookupResponse, ResourceSearchQuery, SubsumesResponse, TranslateResponse,
-};
+use crate::types::{LookupResponse, ResourceSearchQuery, SubsumesResponse, TranslateResponse};
 use helios_persistence::backends::postgres::tls::{
     self, PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
 };
 use helios_persistence::core::database_url::redact_database_url;
 use helios_persistence::tenant::TenantContext;
 
-/// Per-compose in-memory expansion index. Mirrors SQLite's
-/// `inline_compose_index` (backends/sqlite/value_set.rs:296+).
-///
-/// Key = fnv64 of canonicalised compose body + system-version pins. Value =
-/// a `OnceCell` that holds the full, sorted, unfiltered list of expansion
-/// concepts. Slicing (filter / count / offset) happens in Rust on the
-/// cached vec, so once a compose is warm a request avoids all DB I/O.
-///
-/// The `OnceCell` provides **single-flight** semantics: when 50 VUs
-/// simultaneously miss the same key, only the first runs `compute_expansion`
-/// and `populate_cache`; the other 49 await the cell's value and clone its
-/// `Arc` in O(1). Without this, the bench's cold-miss stampede burned
-/// 50× redundant 5,975-row INSERTs on a single VSAC VS (EX04). On error the
-/// cell stays empty so the next caller retries cleanly.
-pub type ComposeExpansionCache =
-    Arc<RwLock<HashMap<u64, Arc<tokio::sync::OnceCell<Arc<Vec<ExpansionContains>>>>>>>;
-
-/// `$lookup` response memo. Mirrors SQLite's `lookup_response_cache`
-/// (backends/sqlite/code_system.rs:240+).
-///
-/// Key = canonicalised request string (`system|code|version|lang|date|props`).
-/// Skipped when `useSupplement` is non-empty since the merged response depends
-/// on per-request supplement resolution.
-pub type LookupResponseCache = Arc<RwLock<HashMap<String, Arc<LookupResponse>>>>;
+use self::expansion_cache::ExpansionCache;
 
 /// `(url, version) → (system_id, name, version)` resolver cache. Mirrors
 /// SQLite's `cs_resolved_meta_cache` (backends/sqlite/code_system.rs:1686+).
@@ -66,33 +50,9 @@ pub type LookupResponseCache = Arc<RwLock<HashMap<String, Arc<LookupResponse>>>>
 pub type ResolvedMetaCache =
     Arc<RwLock<HashMap<(String, Option<String>), (String, String, Option<String>)>>>;
 
-/// `$subsumes` response memo (SS01 hot path).
-/// Key = `"system|version|codeA|codeB"`. Both ancestor-check directions
-/// (subsumes / subsumed-by) share the same key — the outcome captures the
-/// resolved direction.
-pub type SubsumesResponseCache = Arc<RwLock<HashMap<String, Arc<SubsumesResponse>>>>;
-
-/// `$translate` response memo (CM01/CM02 hot path).
-/// Key = `"url|system|code|source|target|target_system|target_code|reverse|date"`.
-pub type TranslateResponseCache = Arc<RwLock<HashMap<String, Arc<TranslateResponse>>>>;
-
-/// Soft cap on cache entries. Once full, new entries are dropped silently
-/// (warm-set wins). 16384 mirrors SQLite's iter-9 cap-raise: each LK*/VC*
-/// pool holds 2000 distinct codes across 3-5 systems = 6-10K keys; the
-/// previous 4096 was being filled by the first two systems' keys, leaving
-/// later systems (LK04 RxNorm, etc.) entirely uncached.
-pub const PG_COMPOSE_CACHE_MAX: usize = 16384;
-
-/// Soft cap on `lookup_response_cache` entries — mirrors SQLite's
-/// `lookup_response_cache_max()` (backends/sqlite/code_system.rs:131-135).
-/// Sized to hold all LK*/VC*/SS01 keys simultaneously (~10K).
-pub const PG_LOOKUP_RESPONSE_CACHE_MAX: usize = 16384;
-
-/// Soft cap on `subsumes_response_cache` entries.
-pub const PG_SUBSUMES_RESPONSE_CACHE_MAX: usize = 16384;
-
-/// Soft cap on `translate_response_cache` entries.
-pub const PG_TRANSLATE_RESPONSE_CACHE_MAX: usize = 16384;
+/// Most entries of each response memo. Sized to hold all the keys of the
+/// benchmark's lookup, validation and subsumption pools at once (~10K).
+const RESPONSE_CACHE_MAX: usize = 16384;
 
 /// Count the resources in `table` matching `query`, ignoring `_count` and
 /// `_offset`, so a searchset Bundle can report the full match count.
@@ -138,6 +98,12 @@ where
 }
 
 impl PostgresTerminologyBackend {
+    /// The cache of the refused-resource index ([`crate::modifiers`]), for
+    /// reading its statement counters.
+    pub fn refused_index_cache(&self) -> Arc<crate::modifiers::RefusedIndexCache> {
+        self.refused_index.clone()
+    }
+
     /// Pooled wrapper around [`count_resources`] for the per-type search traits.
     pub(super) async fn count_search_matches(
         &self,
@@ -292,33 +258,61 @@ where
 #[derive(Clone)]
 pub struct PostgresTerminologyBackend {
     pub(super) pool: Pool,
+    /// Most rows one evaluation of a ValueSet `compose` may read.
+    pub(super) max_compose_rows: usize,
+    /// Advanced by every `invalidate_caches`. Part of the key under which a
+    /// request keeps the expansion of a stored value set, so that a write made
+    /// meanwhile is seen.
+    pub(super) store_generation: Arc<AtomicU64>,
     /// How many [`MaintenanceGuard`]s are alive. While any is, imports and
     /// closure rebuilds run without the statement timeout.
     maintenance: Arc<AtomicUsize>,
     /// Bounds how many pooled connections uncached ValueSet expansions hold.
-    pub(super) expansion_slots: ExpansionSlots,
+    pub(super) expansion_slots: RequestSlots,
+    /// Bounds how many text filters over large expansions run at once.
+    pub(super) filter_slots: RequestSlots,
+    /// Least number of concepts one expansion may load; see
+    /// [`Self::with_expansion_load_limit`].
+    pub(super) expansion_load_limit: usize,
+    /// Most `concept_closure` rows an import may give a code system; see
+    /// [`Self::with_max_closure_rows`].
+    max_closure_rows: usize,
     /// Process-local inline-compose expansion cache. Hot path for repeated
     /// POST $expand requests with identical compose bodies — k6 EX02/04/05/06
     /// pool entries hit the same compose hundreds of times during a 30s run.
-    pub(super) inline_compose_cache: ComposeExpansionCache,
+    pub(super) inline_compose_cache: ExpansionCache,
     /// `$lookup` response memo — LK01-04 hit the same `(system, code,
     /// version, lang)` tuples per pool entry across 50 VUs.
-    pub(super) lookup_response_cache: LookupResponseCache,
+    pub(super) lookup_response_cache: ResponseCache<LookupResponse>,
     /// `resolve_code_system` memo, keyed by `(url, version)`. Drives LK*,
     /// VC*, and SS01 — every CS-touching op begins by resolving the URL to
     /// an internal `(system_id, name, version)` triple.
     pub(super) cs_resolved_meta_cache: ResolvedMetaCache,
+    /// `code_systems.id` → `CodeSystem.hierarchyMeaning`, which `$subsumes`
+    /// asks for on every request it has no remembered answer for.
+    pub(super) cs_hierarchy_meaning_cache: Arc<RwLock<HashMap<String, Option<String>>>>,
     /// `$subsumes` response memo — SS01 hot path was at 17% of SQLite
     /// after iter 2 because find_concept + check_ancestor (recursive CTE)
     /// ran on every request.
-    pub(super) subsumes_response_cache: SubsumesResponseCache,
+    pub(super) subsumes_response_cache: ResponseCache<SubsumesResponse>,
     /// `$translate` response memo — CM01/CM02 hot paths repeat the same
     /// (system, code, target) tuples across pool entries.
-    pub(super) translate_response_cache: TranslateResponseCache,
+    pub(super) translate_response_cache: ResponseCache<TranslateResponse>,
+    /// The stored resources operations refuse to use (unknown modifier
+    /// extensions or implicit rules), read from the `use_refusal` columns.
+    /// See [`crate::modifiers`].
+    pub(super) refused_index: Arc<crate::modifiers::RefusedIndexCache>,
     /// The stored global CodeSystem supplements
     /// (`CodeSystemOperations::global_supplements`), asked for on every
     /// `$lookup`, `$expand` and `$validate-code`.
     pub(super) global_supplements_cache: Arc<RwLock<Option<crate::traits::GlobalSupplements>>>,
+    /// The reserved code spaces of the stored code systems
+    /// (`CodeSystemOperations::reserved_code_spaces`), per version.
+    pub(super) reserved_code_spaces_cache:
+        Arc<crate::backends::reserved_code_spaces::ReservedCodeSpaceCache>,
+    /// Which stored code systems are not case sensitive, see
+    /// [`code_case::CaseFlags`]. Cleared by `invalidate_caches`.
+    pub(super) code_case_flags: Arc<code_case::CaseFlags>,
 }
 
 impl PostgresTerminologyBackend {
@@ -350,12 +344,31 @@ impl PostgresTerminologyBackend {
             })?;
 
             resource_identity::migrate(&mut client).await?;
+            use_refusal::migrate(&client).await?;
+            schema::ensure_code_case_index(&client).await.map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to create the code case index: {}",
+                    error_chain(&e)
+                ))
+            })?;
+            translate_store::migrate(&mut client).await?;
 
             // Backfill `concept_closure` for any system that has hierarchy edges
             // but no closure rows yet. Idempotent and per-system, so existing
             // closures aren't rebuilt. For a fresh CI database, this is a no-op
             // because `hts import` already triggered the build via
             // `migrate_concept_closure_pg` at the end of the import phase.
+            // First the edges stored code systems state in properties an
+            // earlier release did not read: the closure backfill then
+            // rebuilds the closures of the code systems that gain one.
+            schema::migrate_property_hierarchy_pg(&mut client)
+                .await
+                .map_err(|e| {
+                    HtsError::StorageError(format!(
+                        "Failed to apply property hierarchy migration: {}",
+                        error_chain(&e)
+                    ))
+                })?;
             schema::migrate_concept_closure_pg(&mut client)
                 .await
                 .map_err(|e| {
@@ -374,15 +387,36 @@ impl PostgresTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
             maintenance: Arc::new(AtomicUsize::new(0)),
-            expansion_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
-            inline_compose_cache: Arc::new(RwLock::new(HashMap::new())),
-            lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            expansion_slots: RequestSlots::new(
+                EXPANSION_SLOTS,
+                SLOT_WAIT,
+                "Too many ValueSet expansions are being computed; retry shortly",
+            ),
+            filter_slots: RequestSlots::new(FILTER_SLOTS, SLOT_WAIT, FILTERS_BUSY),
+            expansion_load_limit: crate::backends::expansion_budget::MAX_EXPANSION_WORK,
+            max_closure_rows: MAX_CLOSURE_ROWS,
+            inline_compose_cache: ExpansionCache::new(),
+            lookup_response_cache: response_cache(RESPONSE_CACHE_MAX),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
-            subsumes_response_cache: Arc::new(RwLock::new(HashMap::new())),
-            translate_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            cs_hierarchy_meaning_cache: Arc::new(RwLock::new(HashMap::new())),
+            subsumes_response_cache: response_cache(RESPONSE_CACHE_MAX),
+            translate_response_cache: response_cache(RESPONSE_CACHE_MAX),
+            refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
+            code_case_flags: Arc::default(),
         })
+    }
+
+    /// Sets how many rows one evaluation of a ValueSet `compose` may read
+    /// (`HTS_MAX_COMPOSE_ROWS`). The default is
+    /// [`DEFAULT_MAX_COMPOSE_ROWS`](crate::config::DEFAULT_MAX_COMPOSE_ROWS).
+    pub fn with_max_compose_rows(mut self, rows: usize) -> Self {
+        self.max_compose_rows = rows;
+        self
     }
 
     /// Borrow the underlying `deadpool-postgres` connection pool.
@@ -434,25 +468,42 @@ impl PostgresTerminologyBackend {
     /// them at once, each waiting up to `wait` for one before it is refused
     /// with [`HtsError::Busy`]. The default is a quarter of the pool and 5 s.
     pub fn with_expansion_slots(mut self, slots: usize, wait: Duration) -> Self {
-        self.expansion_slots = ExpansionSlots::new(slots, wait);
+        self.expansion_slots = self.expansion_slots.resized(slots, wait);
         self
     }
 
-    /// Build (or rebuild) `concept_closure` for every system that has
-    /// hierarchy edges but no closure rows.
-    ///
-    /// Called once at the end of a CLI bulk import so the server's first
-    /// request doesn't pay the build cost. For SNOMED CT (~20M closure pairs)
-    /// this takes ~30–60 s.
-    pub async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
-        let mut client = self.import_connection().await?;
-        let rebuilt = schema::migrate_concept_closure_pg(&mut client)
-            .await
-            .map_err(|e| {
-                HtsError::StorageError(format!("concept_closure migration: {}", error_chain(&e)))
-            })?;
-        client.release().await;
-        Ok(rebuilt)
+    /// Replaces the slots text filters over large expansions run in: `slots`
+    /// of them at once, each waiting up to `wait` for one before it is refused
+    /// with [`HtsError::Busy`]. The default is 8 and 5 s.
+    pub fn with_filter_slots(mut self, slots: usize, wait: Duration) -> Self {
+        self.filter_slots = self.filter_slots.resized(slots, wait);
+        self
+    }
+
+    /// Replaces how many concepts one ValueSet expansion may load while it is
+    /// computed, over all its includes, excludes and referenced ValueSets,
+    /// before it is refused as too costly. A server configured for larger
+    /// expansions allows 100 times their size instead, whatever limit a
+    /// request asks for. The default is 3,000,000.
+    pub fn with_expansion_load_limit(mut self, concepts: usize) -> Self {
+        self.expansion_load_limit = concepts;
+        self
+    }
+
+    /// Replaces how many bytes of computed ValueSet expansions are kept in
+    /// memory. One expansion may take half of them. The default is 1 GiB.
+    pub fn with_expansion_cache_bytes(mut self, bytes: usize) -> Self {
+        self.inline_compose_cache = ExpansionCache::with_budget(bytes);
+        self
+    }
+
+    /// Replaces how many `concept_closure` rows an import, the finalization of
+    /// one, or a REST write may give a code system before it is refused with
+    /// [`HtsError::TooCostly`]. The default is 200,000,000. A REST write never
+    /// gets more than 1,000,000.
+    pub fn with_max_closure_rows(mut self, rows: usize) -> Self {
+        self.max_closure_rows = rows;
+        self
     }
 
     /// Report the CodeSystem, ValueSet and ConceptMap rows that still have no
@@ -627,21 +678,39 @@ impl TerminologyCaches for PostgresTerminologyBackend {
         let Self {
             // Not a cache: the connection pool itself.
             pool: _,
+            // Not a cache: a configured limit.
+            max_compose_rows: _,
+            // Not a cache: advanced below.
+            store_generation,
             // Not a cache: the slots uncached expansions run in.
             expansion_slots: _,
+            // Not a cache: a limit.
+            filter_slots: _,
+            // Not a cache: a limit.
+            expansion_load_limit: _,
+            // Not a cache: a limit.
+            max_closure_rows: _,
             // Not a cache: the count of live maintenance guards.
             maintenance: _,
             inline_compose_cache,
             lookup_response_cache,
             cs_resolved_meta_cache,
+            cs_hierarchy_meaning_cache,
             subsumes_response_cache,
             translate_response_cache,
+            refused_index,
             global_supplements_cache,
+            reserved_code_spaces_cache,
+            code_case_flags,
         } = self;
+        store_generation.fetch_add(1, Ordering::SeqCst);
+        refused_index.clear();
+        code_case_flags.clear();
 
         if let Ok(mut guard) = global_supplements_cache.write() {
             *guard = None;
         }
+        reserved_code_spaces_cache.clear();
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
         // cache is already unusable, and failing a write because some unrelated
@@ -652,10 +721,11 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             };
         }
 
+        inline_compose_cache.clear();
         clear!(
-            inline_compose_cache,
             lookup_response_cache,
             cs_resolved_meta_cache,
+            cs_hierarchy_meaning_cache,
             subsumes_response_cache,
             translate_response_cache,
             // Iter 7k+: process-global closure COUNT(*) memo (see
@@ -741,80 +811,17 @@ pub(crate) const EXPANSION_SLOTS: usize = POOL_SIZE / 4;
 
 const _: () = assert!(EXPANSION_SLOTS >= 1 && EXPANSION_SLOTS * 2 <= POOL_SIZE);
 
-/// How long an expansion waits for a slot before it is refused. It holds no
-/// connection while it waits.
-const EXPANSION_SLOT_WAIT: Duration = Duration::from_secs(5);
+/// How many text filters over large expansions run at once, each on a blocking
+/// thread. They need a processor and no connection, so they have slots of their
+/// own: a filter over a cached set does not wait for slow expansions.
+///
+/// Wait for one of these with no [`EXPANSION_SLOTS`] slot in hand, or waiting
+/// filters would keep other expansions out.
+const FILTER_SLOTS: usize = 8;
 
-/// The slots uncached ValueSet expansions run in; see [`EXPANSION_SLOTS`].
-#[derive(Clone)]
-pub(super) struct ExpansionSlots {
-    semaphore: Arc<Semaphore>,
-    wait: Duration,
-}
-
-impl ExpansionSlots {
-    fn new(slots: usize, wait: Duration) -> Self {
-        Self {
-            semaphore: Arc::new(Semaphore::new(slots)),
-            wait,
-        }
-    }
-
-    /// A slot if one is free right now.
-    pub(super) fn try_acquire(&self) -> Option<SemaphorePermit<'_>> {
-        self.semaphore.try_acquire().ok()
-    }
-
-    /// Waits for a slot, and refuses with [`HtsError::Busy`] when none frees
-    /// up in time. Call it without a pooled connection in hand, so that
-    /// waiting requests do not occupy the pool.
-    pub(super) async fn acquire(&self) -> Result<SemaphorePermit<'_>, HtsError> {
-        match tokio::time::timeout(self.wait, self.semaphore.acquire()).await {
-            Ok(Ok(permit)) => Ok(permit),
-            _ => Err(HtsError::Busy(
-                "Too many ValueSet expansions are being computed; retry shortly".into(),
-            )),
-        }
-    }
-}
-
-#[cfg(test)]
-mod expansion_slot_tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn an_expansion_is_refused_when_no_slot_frees_up_in_time() {
-        let slots = ExpansionSlots::new(2, Duration::from_secs(5));
-        let first = slots.acquire().await.expect("first slot");
-        let _second = slots.acquire().await.expect("second slot");
-        assert!(slots.try_acquire().is_none());
-
-        let started = tokio::time::Instant::now();
-        let refused = slots.acquire().await;
-        assert!(matches!(refused, Err(HtsError::Busy(_))));
-        assert!(started.elapsed() >= Duration::from_secs(5));
-
-        drop(first);
-        assert!(slots.try_acquire().is_some());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_waiting_expansion_takes_the_slot_another_one_releases() {
-        let slots = ExpansionSlots::new(1, Duration::from_secs(5));
-        let held = slots.acquire().await.expect("the only slot");
-
-        let waiter = {
-            let slots = slots.clone();
-            tokio::spawn(async move { slots.acquire().await.map(drop) })
-        };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        drop(held);
-
-        assert!(waiter.await.expect("waiter task").is_ok());
-        assert!(slots.try_acquire().is_some());
-    }
-}
-
+/// What a text filter that finds no slot in time is refused with.
+const FILTERS_BUSY: &str =
+    "Too many text filters over large ValueSet expansions are running; retry shortly";
 /// Builds the pool, with the TLS connector the URL's `sslmode`, `sslrootcert`,
 /// `sslcert` and `sslkey` ask for (#2746), its `channel_binding` and its other
 /// TLS parameters (see [`tls`]). They are read here and taken off the URL,
@@ -1100,6 +1107,10 @@ impl TerminologyMetadata for PostgresTerminologyBackend {
 
 #[async_trait]
 impl BundleImportBackend for PostgresTerminologyBackend {
+    fn max_closure_rows(&self) -> usize {
+        self.max_closure_rows
+    }
+
     /// Parse a FHIR Bundle via the shared [`bundle_parser`] and write all
     /// contained resources into the PostgreSQL normalized tables.
     async fn import_bundle(
@@ -1111,15 +1122,21 @@ impl BundleImportBackend for PostgresTerminologyBackend {
         self.import_parsed(ctx, parsed).await
     }
 
-    /// Delegates to the inherent [`Self::rebuild_missing_closures`], then drops
-    /// the response caches when anything was rebuilt: a `$subsumes` answered
-    /// from the closure-less state may be sitting in `subsumes_response_cache`.
-    async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
-        let rebuilt = PostgresTerminologyBackend::rebuild_missing_closures(self).await?;
-        if rebuilt > 0 {
+    /// For SNOMED CT (~20M closure pairs) this takes ~30–60 s.
+    async fn rebuild_closures(&self) -> Result<ClosureRebuild, HtsError> {
+        let mut client = self.import_connection().await?;
+        let outcome = schema::migrate_concept_closure_within(&mut client, self.max_closure_rows)
+            .await
+            .map_err(|e| {
+                HtsError::StorageError(format!("concept_closure migration: {}", error_chain(&e)))
+            })?;
+        client.release().await;
+        // An answer from the closure-less state, or one that must now be
+        // refused, may be sitting in the caches.
+        if outcome.changed_answers() {
             self.invalidate_caches();
         }
-        Ok(rebuilt)
+        Ok(outcome)
     }
 
     /// Write an already-parsed bundle, skipping the JSON parse step.
@@ -1146,6 +1163,10 @@ impl BundleImportBackend for PostgresTerminologyBackend {
         // distinguishes empty from non-empty, and a COUNT over an
         // ever-growing concept set would make each batch of a chunked bulk
         // load scan all previously imported rows.
+        //
+        // The closure is measured before the bundle commits: a system whose
+        // closure is refused would answer hierarchy requests wrongly, so the
+        // bundle is refused with it and stores nothing.
         let mut systems_needing_closure: Vec<(String, Option<String>)> = Vec::new();
         for cs in &parsed.code_systems {
             if parsed.defer_closure {
@@ -1223,6 +1244,15 @@ impl BundleImportBackend for PostgresTerminologyBackend {
             .await
             {
                 stats.record_failure("CodeSystem", &cs.url, &e);
+            } else if systems_needing_closure
+                .iter()
+                .any(|(url, version)| url == &cs.url && version == &cs.version)
+                && let Some(sid) =
+                    system_with_concepts(&*tx, &cs.url, cs.version.as_deref()).await?
+            {
+                schema::ensure_closure_within(&*tx, &sid, self.max_closure_rows)
+                    .await
+                    .map_err(|e| refusal_of(&cs.url, e))?;
             }
         }
         for vs in &parsed.value_sets {
@@ -1282,25 +1312,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
         // `http://snomed.info/sct` with an RF2 import), and re-importing the
         // small one must not rebuild the large one.
         for (url, version) in &systems_needing_closure {
-            let row = client
-                .query_opt(
-                    "SELECT id FROM code_systems
-                     WHERE url = $1 AND COALESCE(version, '') = COALESCE($2, '')",
-                    &[url, version],
-                )
-                .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-            let Some(row) = row else { continue };
-            let sid: String = row.get(0);
-            let has_hier: bool = client
-                .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM concept_hierarchy WHERE system_id = $1 LIMIT 1)",
-                    &[&sid],
-                )
-                .await
-                .map(|r| r.get(0))
-                .unwrap_or(false);
-            if has_hier {
+            if let Some(sid) = system_with_concepts(&***client, url, version.as_deref()).await? {
                 if let Err(e) = schema::build_concept_closure_pg(&mut client, &sid).await {
                     tracing::warn!(
                         system_id = %sid,
@@ -1449,12 +1461,16 @@ impl BundleImportBackend for PostgresTerminologyBackend {
     }
 }
 
-/// Strict normalized replacement inside the active persistence transaction.
+/// Strict normalized replacement inside the active persistence transaction. A
+/// code system whose closure would take more than `max_closure_rows` rows, or
+/// more than [`MAX_REST_CLOSURE_ROWS`], is refused with
+/// [`HtsError::TooCostly`]; the caller rolls back.
 pub(crate) async fn write_resource_in_transaction(
     client: &deadpool_postgres::Client,
     resource_type: &str,
     content: &serde_json::Value,
     replace_id: Option<&str>,
+    max_closure_rows: usize,
 ) -> Result<(), HtsError> {
     let parsed = crate::import::parse_crud_resource(resource_type, content)?;
     let kind = crate::backends::resource_identity::ResourceKind::from_resource_type(resource_type)
@@ -1531,9 +1547,10 @@ pub(crate) async fn write_resource_in_transaction(
             .await
             .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
         let sid: String = row.get(0);
-        schema::build_concept_closure_in_transaction(&***client, &sid)
+        let max_rows = max_closure_rows.min(MAX_REST_CLOSURE_ROWS);
+        schema::write_concept_closure(&***client, &sid, max_rows)
             .await
-            .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
+            .map_err(|e| rest_refusal_of(&cs.url, e))?;
     }
     for vs in &parsed.value_sets {
         write_value_set(client, vs, &mut identities, &mut stats).await?;
@@ -1594,6 +1611,26 @@ pub(crate) async fn delete_resource_in_transaction(
 }
 
 // ── PostgreSQL write helpers ───────────────────────────────────────────────────
+
+/// The id of the `code_systems` row at (`url`, `version`) when it has
+/// concepts, with or without hierarchy edges: without them its closure is
+/// each concept as its own ancestor (#4131).
+async fn system_with_concepts(
+    client: &impl tokio_postgres::GenericClient,
+    url: &str,
+    version: Option<&str>,
+) -> Result<Option<String>, HtsError> {
+    let row = client
+        .query_opt(
+            "SELECT id FROM code_systems cs
+             WHERE url = $1 AND COALESCE(version, '') = COALESCE($2, '')
+               AND EXISTS(SELECT 1 FROM concepts k WHERE k.system_id = cs.id)",
+            &[&url, &version],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    Ok(row.map(|row| row.get(0)))
+}
 
 /// Invalidate complete expansions containing this CodeSystem's concepts.
 /// A remaining row would otherwise mark a partial expansion as fully cached.
@@ -1704,7 +1741,8 @@ async fn write_code_system(
            content        = $4,
            resource_json  = $5,
            updated_at     = $6,
-           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9)
+           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9),
+           use_refusal    = $10
          WHERE url = $7 AND COALESCE(version, '') = COALESCE($8, '')
          RETURNING id",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
@@ -1722,6 +1760,7 @@ async fn write_code_system(
                 &cs.url,
                 &cs.version,
                 &cs.authority_rank,
+                &crate::modifiers::column_value(&cs.resource_json),
             ],
         )
         .await
@@ -1735,10 +1774,18 @@ async fn write_code_system(
         })?
         .get(0);
 
-    // Codes whose old parent edges this write has already cleared. A bundle
-    // can list the same code more than once, and the second occurrence must
-    // not wipe the edges the first one just inserted.
-    let mut edges_cleared: HashSet<&str> = HashSet::new();
+    // Replace the edges of the concepts this write holds rather than adding
+    // to them, so a re-import that moves a concept to a new parent (or
+    // reverses an edge) does not leave the old edge behind, which can form a
+    // cycle (#2129). Done for every concept before any edge is written: an
+    // edge can be stated by its parent (a `child` property), and the parent
+    // may come before the child in the bundle. Skipped on a fresh load
+    // (nothing to delete). Mirrors import/fhir_bundle.rs (SQLite).
+    let batch_codes = if skip_child_delete {
+        None
+    } else {
+        Some(clear_replaced_edges(client, &system_id, cs).await?)
+    };
 
     for concept in &cs.concepts {
         let rows = client
@@ -1769,25 +1816,9 @@ async fn write_code_system(
 
         stats.concepts += 1;
 
-        // Replace this concept's parent edges rather than adding to them, so a
-        // re-import that moves a concept to a new parent (or reverses an edge)
-        // does not leave the old edge behind, which can form a cycle (#2129).
-        // A concept and all its parents arrive in one batch, so this is safe
-        // across chunked loads. Skipped on a fresh load (nothing to delete).
-        // Mirrors import/fhir_bundle.rs (SQLite).
-        if !skip_child_delete && edges_cleared.insert(concept.code.as_str()) {
-            client
-                .execute(
-                    "DELETE FROM concept_hierarchy WHERE system_id = $1 AND child_code = $2",
-                    &[&system_id, &concept.code],
-                )
-                .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-        }
-
-        // Hierarchy from nesting or "parent" property.
-        if let Some(ref parent) = concept.parent_code {
-            insert_hierarchy(client, &system_id, parent, &concept.code).await?;
+        // Hierarchy: nesting, `parent` properties and `child` properties.
+        for (parent, child) in concept.edges() {
+            insert_hierarchy(client, &system_id, parent, child).await?;
         }
 
         // Replace any prior child rows for this concept so a re-import fully
@@ -1828,13 +1859,6 @@ async fn write_code_system(
                 )
                 .await
                 .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-            // Extra hierarchy edge from a "parent" property.
-            if prop.is_parent_edge {
-                if let Some(ref pv) = prop.parent_code_value {
-                    insert_hierarchy(client, &system_id, pv, &concept.code).await?;
-                }
-            }
         }
 
         for desig in &concept.designations {
@@ -1856,10 +1880,34 @@ async fn write_code_system(
         }
     }
 
+    if let Some(batch_codes) = &batch_codes {
+        // The edges into these concepts that a concept stored earlier states
+        // with a `child` property: removed above with the other edges into
+        // them, and their parent is not part of this write. Mirrors
+        // `restore_edges_stated_by_parents` in import/fhir_bundle.rs.
+        client
+            .execute(
+                "INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 SELECT $1, c.code, p.value
+                 FROM   concept_properties p
+                 JOIN   concepts c ON c.id = p.concept_id
+                 WHERE  p.property = ANY($3) AND p.value = ANY($2) AND p.value_type = 'code'
+                   AND  c.system_id = $1 AND c.code <> p.value AND c.code <> ALL($2)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    &system_id,
+                    batch_codes,
+                    &cs.hierarchy_properties.child_codes(),
+                ],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    }
+
     // A plain write drops the closure; the caller rebuilds it once the
     // transaction commits. A deferred (chunked) write keeps the closure the
-    // system already has and marks it stale, so readers keep answering from
-    // it until the load's finalize or the next startup rebuilds it. Mirrors
+    // system already has and marks it stale, so readers use the hierarchy
+    // edges until the load's finalize or the next startup rebuilds it. Mirrors
     // sqlite/import/fhir_bundle.rs.
     if defer_closure {
         client
@@ -1877,11 +1925,74 @@ async fn write_code_system(
             )
             .await
             .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+        // The caller measures the hierarchy again, if any is left.
+        client
+            .execute(
+                "DELETE FROM concept_closure_refused WHERE system_id = $1",
+                &[&system_id],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
     }
 
     invalidate_expansion_cache_for_system(client, &cs.url).await?;
     stats.code_systems += 1;
     Ok(())
+}
+
+/// Remove the stored edges that a write of `cs` replaces, and return the
+/// codes it writes. Mirrors `clear_replaced_edges` in import/fhir_bundle.rs,
+/// which says which edges those are.
+async fn clear_replaced_edges<'a>(
+    client: &impl GenericClient,
+    system_id: &str,
+    cs: &'a ParsedCodeSystem,
+) -> Result<Vec<&'a str>, HtsError> {
+    let db = |e: tokio_postgres::Error| HtsError::StorageError(error_chain(&e));
+    let mut codes: Vec<&str> = Vec::with_capacity(cs.concepts.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(cs.concepts.len());
+    for concept in &cs.concepts {
+        if seen.insert(concept.code.as_str()) {
+            codes.push(concept.code.as_str());
+        }
+    }
+
+    // Before the incoming edges go: the edges these concepts stated with a
+    // `child` property the last time they were written. One of them stays
+    // when its child is not part of this write and states the edge itself.
+    client
+        .execute(
+            "DELETE FROM concept_hierarchy h
+             USING  concepts c
+             JOIN   concept_properties p ON p.concept_id = c.id
+             WHERE  c.system_id = $1 AND c.code = ANY($2)
+               AND  p.property = ANY($3) AND p.value_type = 'code'
+               AND  h.system_id = $1 AND h.parent_code = c.code AND h.child_code = p.value
+               AND  p.value <> ALL($2)
+               AND  NOT EXISTS (
+                        SELECT 1 FROM concepts k
+                        JOIN   concept_properties kp ON kp.concept_id = k.id
+                        WHERE  k.system_id = $1 AND k.code = p.value
+                          AND  kp.property = ANY($4) AND kp.value_type = 'code'
+                          AND  kp.value = c.code)",
+            &[
+                &system_id,
+                &codes,
+                &cs.hierarchy_properties.child_codes(),
+                &cs.hierarchy_properties.parent_codes(),
+            ],
+        )
+        .await
+        .map_err(db)?;
+
+    client
+        .execute(
+            "DELETE FROM concept_hierarchy WHERE system_id = $1 AND child_code = ANY($2)",
+            &[&system_id, &codes],
+        )
+        .await
+        .map_err(db)?;
+    Ok(codes)
 }
 
 async fn insert_hierarchy(
@@ -2014,7 +2125,8 @@ async fn write_value_set(
            compose_json   = $4,
            resource_json  = $5,
            updated_at     = $6,
-           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9)
+           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9),
+           use_refusal    = $10
          WHERE url = $7 AND COALESCE(version, '') = COALESCE($8, '')",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
     );
@@ -2031,6 +2143,7 @@ async fn write_value_set(
                 &vs.url,
                 &vs.version,
                 &vs.authority_rank,
+                &crate::modifiers::column_value(&vs.resource_json),
             ],
         )
         .await
@@ -2066,9 +2179,9 @@ async fn release_concept_map_id(
     }
 }
 
-/// Move a stored map, with its elements, from `old_id` to the unused `new_id`.
-/// `concept_map_elements.map_id` has no `ON UPDATE CASCADE`, so the elements
-/// wait on a placeholder row while the map's primary key changes.
+/// Move a stored map, with its groups and elements, from `old_id` to the
+/// unused `new_id`. Their `map_id` has no `ON UPDATE CASCADE`, so they wait on
+/// a placeholder row while the map's primary key changes.
 async fn rekey_concept_map(
     client: &impl GenericClient,
     old_id: &str,
@@ -2076,12 +2189,14 @@ async fn rekey_concept_map(
 ) -> Result<(), HtsError> {
     let parked = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let move_elements = "UPDATE concept_map_elements SET map_id = $1 WHERE map_id = $2";
-    let steps: [(&str, &[&(dyn tokio_postgres::types::ToSql + Sync)]); 5] = [
+    let move_groups = "UPDATE concept_map_groups SET map_id = $1 WHERE map_id = $2";
+    let steps: [(&str, &[&(dyn tokio_postgres::types::ToSql + Sync)]); 7] = [
         (
             "INSERT INTO concept_maps (id, url, created_at) VALUES ($1, $1, '')",
             &[&parked],
         ),
         (move_elements, &[&parked, &old_id]),
+        (move_groups, &[&parked, &old_id]),
         (
             "UPDATE concept_maps SET id = $1,
                resource_json = jsonb_set(resource_json, '{id}', to_jsonb($1::text))
@@ -2089,6 +2204,7 @@ async fn rekey_concept_map(
             &[&new_id, &old_id],
         ),
         (move_elements, &[&new_id, &parked]),
+        (move_groups, &[&new_id, &parked]),
         ("DELETE FROM concept_maps WHERE id = $1", &[&parked]),
     ];
     for (sql, params) in steps {
@@ -2097,6 +2213,134 @@ async fn rekey_concept_map(
             .await
             .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
     }
+    Ok(())
+}
+
+/// A connection [`write_concept_map_content`] writes through: a pooled one
+/// during an import ([`Pooled`]), the plain transaction of the startup
+/// migration ([`InMigration`]). `deadpool_postgres::GenericClient` cannot be
+/// named for both: it is not implemented for a plain `tokio_postgres`
+/// transaction.
+pub(super) trait MapContentSink: Sync {
+    fn execute<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl std::future::Future<Output = Result<u64, tokio_postgres::Error>> + Send + 'a;
+}
+
+pub(super) struct Pooled<'c, C>(pub &'c C);
+
+impl<C: GenericClient> MapContentSink for Pooled<'_, C> {
+    fn execute<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl std::future::Future<Output = Result<u64, tokio_postgres::Error>> + Send + 'a {
+        self.0.execute(statement, params)
+    }
+}
+
+pub(super) struct InMigration<'c, 't>(pub &'c tokio_postgres::Transaction<'t>);
+
+impl MapContentSink for InMigration<'_, '_> {
+    fn execute<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl std::future::Future<Output = Result<u64, tokio_postgres::Error>> + Send + 'a {
+        self.0.execute(statement, params)
+    }
+}
+
+/// Rows per `INSERT` of [`write_concept_map_content`].
+const MAP_ELEMENT_INSERT_BATCH: usize = 5000;
+
+/// Replace the groups and elements stored for the map `map_id` with those of
+/// `cm`, and mark the map as indexed for `$translate`
+/// (`concept_maps.groups_indexed`). The elements go in
+/// [`MAP_ELEMENT_INSERT_BATCH`] rows per statement, in the order the map
+/// lists them.
+///
+/// Used by the import and by the migration that indexes the maps of a
+/// database written before `concept_map_groups` existed
+/// ([`translate_store`]).
+pub(super) async fn write_concept_map_content(
+    client: &impl MapContentSink,
+    map_id: &str,
+    cm: &ParsedConceptMap,
+) -> Result<(), HtsError> {
+    let storage = |e: tokio_postgres::Error| HtsError::StorageError(error_chain(&e));
+    client
+        .execute(
+            "DELETE FROM concept_map_elements WHERE map_id = $1",
+            &[&map_id],
+        )
+        .await
+        .map_err(storage)?;
+    client
+        .execute(
+            "DELETE FROM concept_map_groups WHERE map_id = $1",
+            &[&map_id],
+        )
+        .await
+        .map_err(storage)?;
+
+    for group in &cm.groups {
+        client
+            .execute(
+                "INSERT INTO concept_map_groups
+                 (map_id, source_system, target_system, source_version, target_version, unmapped)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    &map_id,
+                    &group.source_system,
+                    &group.target_system,
+                    &group.source_version,
+                    &group.target_version,
+                    &group.unmapped,
+                ],
+            )
+            .await
+            .map_err(storage)?;
+    }
+
+    for batch in cm.elements.chunks(MAP_ELEMENT_INSERT_BATCH) {
+        let column = |value: fn(&bundle_parser::ParsedMapElement) -> &str| -> Vec<&str> {
+            batch.iter().map(value).collect()
+        };
+        let extra: Vec<Option<&str>> = batch.iter().map(|el| el.extra.as_deref()).collect();
+        client
+            .execute(
+                "INSERT INTO concept_map_elements
+                 (map_id, source_system, source_code, target_system, target_code, equivalence, extra)
+                 SELECT $1, t.source_system, t.source_code, t.target_system, t.target_code,
+                        t.equivalence, t.extra
+                   FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+                        WITH ORDINALITY AS t(source_system, source_code, target_system,
+                                             target_code, equivalence, extra, position)
+                  ORDER BY t.position",
+                &[
+                    &map_id,
+                    &column(|el| &el.source_system),
+                    &column(|el| &el.source_code),
+                    &column(|el| &el.target_system),
+                    &column(|el| &el.target_code),
+                    &column(|el| &el.equivalence),
+                    &extra,
+                ],
+            )
+            .await
+            .map_err(storage)?;
+    }
+    client
+        .execute(
+            "UPDATE concept_maps SET groups_indexed = 1 WHERE id = $1",
+            &[&map_id],
+        )
+        .await
+        .map_err(storage)?;
     Ok(())
 }
 
@@ -2192,7 +2436,8 @@ async fn write_concept_map(
            target_uri     = $5,
            status         = $6,
            resource_json  = $7,
-           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9)
+           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9),
+           use_refusal    = $10
          WHERE url = $8
          RETURNING id",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
@@ -2210,6 +2455,7 @@ async fn write_concept_map(
                 &resource_json,
                 &cm.url,
                 &cm.authority_rank,
+                &crate::modifiers::column_value(&cm.resource_json),
             ],
         )
         .await
@@ -2223,34 +2469,7 @@ async fn write_concept_map(
         })?
         .get(0);
 
-    // Remove stale elements before re-inserting.
-    client
-        .execute(
-            "DELETE FROM concept_map_elements WHERE map_id = $1",
-            &[&map_id],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-    for el in &cm.elements {
-        client
-            .execute(
-                "INSERT INTO concept_map_elements
-                 (map_id, source_system, source_code, target_system, target_code, equivalence)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT DO NOTHING",
-                &[
-                    &map_id,
-                    &el.source_system,
-                    &el.source_code,
-                    &el.target_system,
-                    &el.target_code,
-                    &el.equivalence,
-                ],
-            )
-            .await
-            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-    }
+    write_concept_map_content(&Pooled(client), &map_id, cm).await?;
 
     stats.concept_maps += 1;
     Ok(())

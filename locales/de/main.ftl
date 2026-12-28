@@ -1735,6 +1735,7 @@ hts-import-status-empty = Es wurde noch kein Import gesendet.
 hts-import-status-success = Import abgeschlossen
 hts-import-status-partial = Import teilweise erfolgreich
 hts-import-status-rejected = Import abgelehnt
+hts-import-status-timed-out = Zeitueberschreitung beim Import
 hts-import-status-too-large = Bundle zu gross
 hts-import-counts-heading = Anzahl pro Ressource
 hts-import-counts-created = Erstellt / aktualisiert
@@ -1774,6 +1775,8 @@ hts-import-review-note = Vor dem Absenden wird nichts geschrieben. Wie viele Res
 hts-import-counts-resource = Ressource
 hts-import-raw-toggle = Rohantwort
 hts-import-rejected-note = Es wurde nichts in den Terminologiespeicher geschrieben.
+hts-import-timed-out-note = Beim Server ist die Zeit abgelaufen, bevor der Import fertig war (HTTP 408). Ein Teil des Bundles ist moeglicherweise bereits gespeichert.
+hts-import-http-status-note = Der Server hat mit HTTP { $status } ohne OperationOutcome geantwortet.
 hts-import-tag-success = Erfolg
 hts-import-tag-partial = Teilweise
 hts-import-tag-error = Fehler
@@ -1874,7 +1877,6 @@ hts-vs-expand-result-heading = Expansion
 hts-vs-expand-table-caption = Vom Terminologieserver zurückgegebene Expansionsmitglieder.
 hts-vs-expand-tree-note = Der Baummodus liefert die gesamte Hierarchie; der Pager gibt es nur im flachen Modus.
 hts-cm-translate-table-caption = Vom Terminologieserver zurückgegebene Übersetzungstreffer.
-hts-cm-translate-origin-reverse-note = Im Rückwärtsmodus lässt HTS originMap weg, daher kann ein Treffer keiner bestimmten ConceptMap zugeordnet werden. Jede Herkunftszelle bleibt bewusst ein Gedankenstrich – es fehlt kein Wert.
 
 
 # Capability & Conformance page (HTS mirror of HFS's page). The shared

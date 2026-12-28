@@ -39,12 +39,12 @@ use crate::validation::validation_outcome_from_parts;
 /// `Parameters` wrapper).
 #[derive(Debug, Default, Deserialize)]
 pub struct ValidateQuery {
-    mode: Option<String>,
-    profile: Option<String>,
+    pub(crate) mode: Option<String>,
+    pub(crate) profile: Option<String>,
 }
 
 /// The operation inputs after unwrapping body/query.
-struct ValidateInputs {
+pub(crate) struct ValidateInputs {
     resource: Option<Value>,
     mode: ValidateMode,
     profiles: Vec<String>,
@@ -79,7 +79,10 @@ impl ValidateMode {
 /// Unwrap the request body: either a raw resource, or a `Parameters`
 /// carrying `resource` / `mode` / `profile` parts. Query parameters fill in
 /// whatever the body did not provide.
-fn unwrap_inputs(body: Option<Value>, query: &ValidateQuery) -> Result<ValidateInputs, RestError> {
+pub(crate) fn unwrap_inputs(
+    body: Option<Value>,
+    query: &ValidateQuery,
+) -> Result<ValidateInputs, RestError> {
     let mut resource = None;
     let mut mode_raw: Option<String> = None;
     let mut profiles: Vec<String> = Vec::new();
@@ -144,44 +147,74 @@ fn unwrap_inputs(body: Option<Value>, query: &ValidateQuery) -> Result<ValidateI
     })
 }
 
-/// Shared tail: run validation and shape the 200 OperationOutcome response.
-#[allow(clippy::too_many_arguments)]
-async fn respond<S>(
-    state: &AppState<S>,
-    fhir_version: helios_fhir::FhirVersion,
-    mut inputs: ValidateInputs,
-    resource_type: &str,
-    tenant: &TenantExtractor,
-    req_headers: &HeaderMap,
-    instance_id: Option<String>,
-    instance_write: bool,
-) -> RestResult<Response>
-where
-    S: ResourceStorage + Send + Sync,
-{
-    let negotiated = negotiate_format(req_headers, None);
-    let instance_id = instance_id.or_else(|| {
-        inputs
-            .resource
+impl ValidateInputs {
+    /// The same inputs, for a resource read from storage.
+    pub(crate) fn with_resource(mut self, resource: Value) -> Self {
+        self.resource = Some(resource);
+        self
+    }
+
+    /// The `id` on the resource being validated, if it has one.
+    pub(crate) fn resource_id(&self) -> Option<String> {
+        self.resource
             .as_ref()
             .and_then(|r| r.get("id"))
             .and_then(Value::as_str)
             .map(str::to_string)
-    });
-    if instance_write && inputs.mode == ValidateMode::General {
-        inputs.mode = ValidateMode::Update;
     }
 
+    /// `POST [type]/[id]/$validate` with no mode is update semantics.
+    pub(crate) fn apply_instance_write(&mut self) {
+        if self.mode == ValidateMode::General {
+            self.mode = ValidateMode::Update;
+        }
+    }
+
+    /// Refuses inputs that cannot be validated as a `resource_type`: no
+    /// resource, or one of another type. A delete validates no content.
+    pub(crate) fn admit(&self, resource_type: &str) -> RestResult<()> {
+        if self.mode == ValidateMode::Delete {
+            return Ok(());
+        }
+        let Some(resource) = &self.resource else {
+            return Err(RestError::BadRequest {
+                message:
+                    "$validate requires a resource (in the body or as the 'resource' parameter)"
+                        .to_string(),
+            });
+        };
+        // The resource must be of the addressed type.
+        if let Some(body_type) = resource.get("resourceType").and_then(Value::as_str)
+            && body_type != resource_type
+        {
+            return Err(RestError::BadRequest {
+                message: format!(
+                    "Resource type in body ({body_type}) does not match URL ({resource_type})"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Runs the validation and returns its OperationOutcome. Shared by the direct
+/// handlers and a Bundle entry (`bundle_operation`).
+pub(crate) async fn run_validation<S>(
+    state: &AppState<S>,
+    fhir_version: helios_fhir::FhirVersion,
+    inputs: ValidateInputs,
+    resource_type: &str,
+    tenant: &TenantExtractor,
+    instance_id: Option<&str>,
+) -> RestResult<Value>
+where
+    S: ResourceStorage + Send + Sync,
+{
+    inputs.admit(resource_type)?;
+
     if inputs.mode == ValidateMode::Delete {
-        let extra =
-            delete_mode_issues(state, tenant, resource_type, instance_id.as_deref()).await?;
-        let outcome = validation_outcome_from_parts(&[], extra);
-        return format_resource_response(
-            StatusCode::OK,
-            HeaderMap::new(),
-            &outcome,
-            negotiated.format,
-        );
+        let extra = delete_mode_issues(state, tenant, resource_type, instance_id).await?;
+        return Ok(validation_outcome_from_parts(&[], extra));
     }
 
     let Some(resource) = inputs.resource else {
@@ -190,17 +223,6 @@ where
                 .to_string(),
         });
     };
-
-    // The resource must be of the addressed type.
-    if let Some(body_type) = resource.get("resourceType").and_then(Value::as_str)
-        && body_type != resource_type
-    {
-        return Err(RestError::BadRequest {
-            message: format!(
-                "Resource type in body ({body_type}) does not match URL ({resource_type})"
-            ),
-        });
-    }
 
     let issues = if inputs.mode == ValidateMode::Profile {
         state
@@ -227,10 +249,10 @@ where
 
     let extra = match inputs.mode {
         ValidateMode::Create => {
-            create_mode_issues(state, tenant, resource_type, instance_id.as_deref()).await?
+            create_mode_issues(state, tenant, resource_type, instance_id).await?
         }
         ValidateMode::Update => {
-            update_mode_issues(state, tenant, resource_type, instance_id.as_deref()).await?
+            update_mode_issues(state, tenant, resource_type, instance_id).await?
         }
         _ => Vec::new(),
     };
@@ -241,7 +263,39 @@ where
         "$validate completed"
     );
 
-    let outcome = validation_outcome_from_parts(&issues, extra);
+    Ok(validation_outcome_from_parts(&issues, extra))
+}
+
+/// Shared tail: run validation and shape the 200 OperationOutcome response.
+#[allow(clippy::too_many_arguments)]
+async fn respond<S>(
+    state: &AppState<S>,
+    fhir_version: helios_fhir::FhirVersion,
+    mut inputs: ValidateInputs,
+    resource_type: &str,
+    tenant: &TenantExtractor,
+    req_headers: &HeaderMap,
+    instance_id: Option<String>,
+    instance_write: bool,
+) -> RestResult<Response>
+where
+    S: ResourceStorage + Send + Sync,
+{
+    let negotiated = negotiate_format(req_headers, None);
+    let instance_id = instance_id.or_else(|| inputs.resource_id());
+    if instance_write {
+        inputs.apply_instance_write();
+    }
+
+    let outcome = run_validation(
+        state,
+        fhir_version,
+        inputs,
+        resource_type,
+        tenant,
+        instance_id.as_deref(),
+    )
+    .await?;
     format_resource_response(
         StatusCode::OK,
         HeaderMap::new(),
@@ -388,8 +442,7 @@ where
             id: id.clone(),
         })?;
 
-    let mut inputs = unwrap_inputs(None, &query)?;
-    inputs.resource = Some(stored.content().clone());
+    let inputs = unwrap_inputs(None, &query)?.with_resource(stored.content().clone());
     respond(
         &state,
         version.storage_version_or(state.config().default_fhir_version),

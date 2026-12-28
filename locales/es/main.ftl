@@ -1731,6 +1731,7 @@ hts-import-status-empty = Aun no se envio ninguna importacion.
 hts-import-status-success = Importacion completa
 hts-import-status-partial = Importacion parcialmente exitosa
 hts-import-status-rejected = Importacion rechazada
+hts-import-status-timed-out = Tiempo de importacion agotado
 hts-import-status-too-large = Bundle demasiado grande
 hts-import-counts-heading = Conteos por recurso
 hts-import-counts-created = Creados / actualizados
@@ -1770,6 +1771,8 @@ hts-import-review-note = No se escribe nada hasta que confirmes. El servidor inf
 hts-import-counts-resource = Recurso
 hts-import-raw-toggle = Respuesta sin procesar
 hts-import-rejected-note = No se escribio nada en el almacen de terminologia.
+hts-import-timed-out-note = El servidor agoto el tiempo de espera antes de terminar la importacion (HTTP 408). Es posible que parte del Bundle ya este guardada.
+hts-import-http-status-note = El servidor respondio HTTP { $status } sin un OperationOutcome.
 hts-import-tag-success = Correcto
 hts-import-tag-partial = Parcial
 hts-import-tag-error = Error
@@ -1870,7 +1873,6 @@ hts-vs-expand-result-heading = Expansión
 hts-vs-expand-table-caption = Miembros de la expansión devueltos por el servidor de terminología.
 hts-vs-expand-tree-note = El modo árbol devuelve toda la jerarquía; el paginador solo existe en modo plano.
 hts-cm-translate-table-caption = Coincidencias de traducción devueltas por el servidor de terminología.
-hts-cm-translate-origin-reverse-note = En modo inverso HTS omite originMap, por lo que una coincidencia no puede atribuirse a un mapa de conceptos concreto. Cada celda de Origen queda como raya por diseño: no es un valor ausente.
 
 
 # Capability & Conformance page (HTS mirror of HFS's page). The shared

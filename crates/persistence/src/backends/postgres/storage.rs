@@ -3719,6 +3719,7 @@ impl PostgresBackend {
                         resource_id,
                         last_updated,
                         self.index_layout(),
+                        self.max_composite_rows(),
                         values,
                     ),
                     incomplete,
@@ -9025,6 +9026,7 @@ impl PostgresBackend {
             resource_id,
             resource.last_modified(),
             self.index_layout(),
+            self.max_composite_rows(),
             values,
         );
         for contained in extractor.extract_contained(content) {

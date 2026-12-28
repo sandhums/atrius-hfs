@@ -1845,6 +1845,7 @@ hts-import-status-empty = No import has been submitted yet.
 hts-import-status-success = Import complete
 hts-import-status-partial = Import partially succeeded
 hts-import-status-rejected = Import rejected
+hts-import-status-timed-out = Import timed out
 hts-import-status-too-large = Bundle too large
 hts-import-counts-heading = Counts by resource
 hts-import-counts-created = Created / updated
@@ -1885,6 +1886,8 @@ hts-import-review-note = Nothing is written until you submit. How many resources
 hts-import-counts-resource = Resource
 hts-import-raw-toggle = Raw response
 hts-import-rejected-note = Nothing was written to the terminology store.
+hts-import-timed-out-note = The server timed out before the import finished (HTTP 408). Part of the Bundle may already be stored.
+hts-import-http-status-note = The server answered HTTP { $status } without an OperationOutcome.
 hts-import-tag-success = Success
 hts-import-tag-partial = Partial
 hts-import-tag-error = Error
@@ -1988,7 +1991,6 @@ hts-vs-expand-result-heading = Expansion
 hts-vs-expand-table-caption = Expansion members returned by the terminology server.
 hts-vs-expand-tree-note = Tree mode returns the whole hierarchy; the pager is flat-mode only.
 hts-cm-translate-table-caption = Translate matches returned by the terminology server.
-hts-cm-translate-origin-reverse-note = In reverse mode HTS omits originMap, so a match cannot be attributed to a specific concept map. Every Origin cell stays an em-dash by design — it is not a missing value.
 
 
 # Capability & Conformance page (HTS mirror of HFS's page). The shared
