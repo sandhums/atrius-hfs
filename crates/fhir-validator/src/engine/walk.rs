@@ -242,6 +242,23 @@ pub(super) fn conforms_to(
         .any(|error| error.severity == Severity::Error)
 }
 
+/// Schema for an element `type` code such as `Identifier`.
+///
+/// An overlay may publish a constraint under that same bare name (the
+/// Extensions Pack `elementdefinition-identifier` is named `Identifier` and
+/// types `Extension`). The datatype itself stays at its core canonical.
+fn type_schema_for(resolver: &dyn SchemaResolver, name: &str) -> Option<Arc<FhirSchema>> {
+    let resolved = resolver.resolve(name)?;
+    if resolved.derivation.as_deref() != Some("constraint")
+        || resolved.type_.as_deref() == Some(name)
+        || !super::references::is_type_name(name)
+    {
+        return Some(resolved);
+    }
+    let url = format!("http://hl7.org/fhir/StructureDefinition/{name}");
+    resolver.resolve(&url).or(Some(resolved))
+}
+
 /// Schema for a `resourceType` value, or `None` when the string is not the
 /// name of a resource type the resolver knows (#3975).
 ///
@@ -368,7 +385,7 @@ fn add_schemas_at_depth(
         && !names_itself
         && !set.contains_key(&type_ref)
     {
-        match ctx.resolver.resolve(&type_ref) {
+        match type_schema_for(ctx.resolver, &type_ref) {
             Some(type_schema) => add_schemas_at_depth(ctx, set, type_schema, &type_ref, depth + 1),
             None => ctx.error(
                 ErrorKind::UnknownSchema,

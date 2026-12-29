@@ -431,6 +431,74 @@ fn materialize_seeded_atrius_ig_has_no_warnings() {
     );
 }
 
+#[test]
+fn extensions_pack_identifier_name_does_not_hide_patient_identifier() {
+    // hl7.fhir.uv.extensions.r4 publishes elementdefinition-identifier with
+    // `"name": "Identifier"` and `"type": "Extension"`. Overlaying that
+    // package must still validate Patient.identifier as Identifier.
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://hl7.org/fhir/StructureDefinition/elementdefinition-identifier",
+        "name": "Identifier",
+        "status": "active",
+        "kind": "complex-type",
+        "abstract": false,
+        "type": "Extension",
+        "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Extension",
+        "derivation": "constraint",
+        "differential": {
+            "element": [
+                { "id": "Extension", "path": "Extension", "min": 0, "max": "*" },
+                {
+                    "id": "Extension.url",
+                    "path": "Extension.url",
+                    "fixedUri": "http://hl7.org/fhir/StructureDefinition/elementdefinition-identifier"
+                }
+            ]
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path()
+            .join("StructureDefinition-elementdefinition-identifier.json"),
+        serde_json::to_vec(&sd).unwrap(),
+    )
+    .unwrap();
+    let (registry, report) = materialize_package(tmp.path()).unwrap();
+    assert!(
+        report.convert_errors.is_empty(),
+        "{:?}",
+        report.convert_errors
+    );
+    assert!(
+        registry.resolve("Identifier").is_none(),
+        "package overlay must not index the extension under the core datatype name"
+    );
+    assert!(
+        registry
+            .resolve("http://hl7.org/fhir/StructureDefinition/elementdefinition-identifier")
+            .is_some()
+    );
+
+    let resolver = Arc::new(CompositeResolver::new(vec![
+        Arc::new(registry) as Arc<dyn SchemaResolver>,
+        packs::core_registry(FhirVersion::R4),
+    ]));
+    let outcome = Validator::new(resolver).validate_sync(
+        &json!({
+            "resourceType": "Patient",
+            "identifier": [{ "system": "https://atrius.in/smoke", "value": "mrn-1" }],
+            "name": [{ "text": "Smoke" }]
+        }),
+        &ValidationOptions::default(),
+    );
+    assert!(
+        outcome.errors.is_empty(),
+        "Patient.identifier must stay an Identifier: {:?}",
+        outcome.errors
+    );
+}
+
 fn seeded_atrius_ig_package() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ATRIUS_IG_PACKAGE") {
         let path = PathBuf::from(p);

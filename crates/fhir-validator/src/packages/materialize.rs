@@ -44,13 +44,17 @@ pub fn materialize_package(
                 for w in conversion.warnings {
                     report.warnings.push(w);
                 }
-                if registry.insert(conversion.schema) {
+                // Index by canonical URL only. Package profiles and extensions
+                // are claimed by `meta.profile` / `extension.url`. Indexing
+                // `name` would let an overlay such as the Extensions Pack
+                // (`elementdefinition-identifier` is named `Identifier`) hide
+                // the core datatype of the same name.
+                if registry.insert_by_url(conversion.schema) {
                     report.inserted += 1;
                 } else {
-                    report.warnings.push(format!(
-                        "StructureDefinition has neither url nor name: {}",
-                        sd_label(sd)
-                    ));
+                    report
+                        .warnings
+                        .push(format!("StructureDefinition has no url: {}", sd_label(sd)));
                 }
             }
             Err(e) => {
