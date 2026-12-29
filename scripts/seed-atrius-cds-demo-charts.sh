@@ -59,8 +59,8 @@ echo "Seeding Atrius CDS demo charts on $clinical"
 put "Patient/hf-smoke2" "$(jq -n --arg now "$now" '{
   resourceType:"Patient", id:"hf-smoke2", gender:"male", birthDate:"1950-01-01",
   meta:{profile:["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-  identifier:[{system:"https://atrius.in/smoke", value:"hf-smoke2"}],
-  name:[{family:"Smoke", given:["HF"]}]
+  identifier:[{type:{coding:[{system:"http://terminology.hl7.org/CodeSystem/v2-0203", code:"MR", display:"Medical record number"}]}, system:"https://atrius.in/smoke", value:"hf-smoke2"}],
+  name:[{text:"HF Smoke", family:"Smoke", given:["HF"]}]
 }')"
 put "Encounter/hf-smoke-enc" "$(jq -n '{
   resourceType:"Encounter", id:"hf-smoke-enc", status:"in-progress",
@@ -74,8 +74,8 @@ put "Condition/hf-smoke-cond" "$(condition_ed hf-smoke-cond 84114007 'Heart fail
 put "Patient/dyspnea-smoke" "$(jq -n '{
   resourceType:"Patient", id:"dyspnea-smoke", gender:"female", birthDate:"1955-06-15",
   meta:{profile:["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-  identifier:[{system:"https://atrius.in/smoke", value:"dyspnea-smoke"}],
-  name:[{family:"Smoke", given:["Dyspnea"]}]
+  identifier:[{type:{coding:[{system:"http://terminology.hl7.org/CodeSystem/v2-0203", code:"MR", display:"Medical record number"}]}, system:"https://atrius.in/smoke", value:"dyspnea-smoke"}],
+  name:[{text:"Dyspnea Smoke", family:"Smoke", given:["Dyspnea"]}]
 }')"
 put "Encounter/dyspnea-smoke-enc" "$(jq -n '{
   resourceType:"Encounter", id:"dyspnea-smoke-enc", status:"in-progress",
@@ -96,8 +96,8 @@ put "Condition/dyspnea-smoke-cond" "$(condition_ed dyspnea-smoke-cond 267036007 
 put "Patient/sepsis-smoke" "$(jq -n '{
   resourceType:"Patient", id:"sepsis-smoke", gender:"female", birthDate:"1960-01-01",
   meta:{profile:["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-  identifier:[{system:"https://atrius.in/smoke", value:"sepsis-smoke"}],
-  name:[{family:"Smoke", given:["Sepsis"]}]
+  identifier:[{type:{coding:[{system:"http://terminology.hl7.org/CodeSystem/v2-0203", code:"MR", display:"Medical record number"}]}, system:"https://atrius.in/smoke", value:"sepsis-smoke"}],
+  name:[{text:"Sepsis Smoke", family:"Smoke", given:["Sepsis"]}]
 }')"
 put "Encounter/sepsis-smoke-enc" "$(jq -n '{
   resourceType:"Encounter", id:"sepsis-smoke-enc", status:"in-progress",
@@ -127,8 +127,8 @@ done
 put "Patient/surg-smoke" "$(jq -n '{
   resourceType:"Patient", id:"surg-smoke", gender:"male", birthDate:"1975-01-01",
   meta:{profile:["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-  identifier:[{system:"https://atrius.in/smoke", value:"surg-smoke"}],
-  name:[{family:"Smoke", given:["Surgical"]}]
+  identifier:[{type:{coding:[{system:"http://terminology.hl7.org/CodeSystem/v2-0203", code:"MR", display:"Medical record number"}]}, system:"https://atrius.in/smoke", value:"surg-smoke"}],
+  name:[{text:"Surgical Smoke", family:"Smoke", given:["Surgical"]}]
 }')"
 put "Encounter/surg-smoke-enc" "$(jq -n '{
   resourceType:"Encounter", id:"surg-smoke-enc", status:"in-progress",
@@ -142,8 +142,8 @@ put "Encounter/surg-smoke-enc" "$(jq -n '{
 put "Patient/crit-ui-smoke" "$(jq -n '{
   resourceType:"Patient", id:"crit-ui-smoke", gender:"female", birthDate:"1965-06-01",
   meta:{profile:["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-  identifier:[{system:"https://atrius.in/smoke", value:"crit-ui-smoke"}],
-  name:[{family:"Smoke", given:["CriticalLabs"]}]
+  identifier:[{type:{coding:[{system:"http://terminology.hl7.org/CodeSystem/v2-0203", code:"MR", display:"Medical record number"}]}, system:"https://atrius.in/smoke", value:"crit-ui-smoke"}],
+  name:[{text:"CriticalLabs Smoke", family:"Smoke", given:["CriticalLabs"]}]
 }')"
 put "Encounter/crit-ui-smoke-enc" "$(jq -n '{
   resourceType:"Encounter", id:"crit-ui-smoke-enc", status:"in-progress",
@@ -166,8 +166,8 @@ put "Observation/crit-ui-k" "$(jq -n --arg now "$now" '{
 put "Patient/prev-ui-smoke" "$(jq -n '{
   resourceType:"Patient", id:"prev-ui-smoke", gender:"male", birthDate:"1968-01-01",
   meta:{profile:["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-  identifier:[{system:"https://atrius.in/smoke", value:"prev-ui-smoke"}],
-  name:[{family:"Smoke", given:["Preventive"]}]
+  identifier:[{type:{coding:[{system:"http://terminology.hl7.org/CodeSystem/v2-0203", code:"MR", display:"Medical record number"}]}, system:"https://atrius.in/smoke", value:"prev-ui-smoke"}],
+  name:[{text:"Preventive Smoke", family:"Smoke", given:["Preventive"]}]
 }')"
 put "Encounter/prev-ui-smoke-enc" "$(jq -n '{
   resourceType:"Encounter", id:"prev-ui-smoke-enc", status:"in-progress",
@@ -180,8 +180,8 @@ put "Encounter/prev-ui-smoke-enc" "$(jq -n '{
 put "Patient/ddi-smoke" "$(jq -n '{
   resourceType:"Patient", id:"ddi-smoke", gender:"male", birthDate:"1960-01-01",
   meta:{profile:["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-  identifier:[{system:"https://atrius.in/smoke", value:"ddi-smoke"}],
-  name:[{family:"Smoke", given:["DDI"]}]
+  identifier:[{type:{coding:[{system:"http://terminology.hl7.org/CodeSystem/v2-0203", code:"MR", display:"Medical record number"}]}, system:"https://atrius.in/smoke", value:"ddi-smoke"}],
+  name:[{text:"DDI Smoke", family:"Smoke", given:["DDI"]}]
 }')"
 put "Encounter/ddi-smoke-enc" "$(jq -n '{
   resourceType:"Encounter", id:"ddi-smoke-enc", status:"in-progress",
@@ -207,8 +207,8 @@ put "MedicationRequest/ddi-statin" "$(jq -n --arg now "$now" '{
 put "Patient/renal-smoke" "$(jq -n '{
   resourceType:"Patient", id:"renal-smoke", gender:"female", birthDate:"1955-01-01",
   meta:{profile:["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-  identifier:[{system:"https://atrius.in/smoke", value:"renal-smoke"}],
-  name:[{family:"Smoke", given:["Renal"]}]
+  identifier:[{type:{coding:[{system:"http://terminology.hl7.org/CodeSystem/v2-0203", code:"MR", display:"Medical record number"}]}, system:"https://atrius.in/smoke", value:"renal-smoke"}],
+  name:[{text:"Renal Smoke", family:"Smoke", given:["Renal"]}]
 }')"
 put "Encounter/renal-smoke-enc" "$(jq -n '{
   resourceType:"Encounter", id:"renal-smoke-enc", status:"in-progress",

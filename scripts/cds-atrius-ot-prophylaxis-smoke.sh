@@ -25,8 +25,11 @@ patient() {
   jq -n --arg id "$1" '{
     resourceType: "Patient", id: $id, gender: "unknown", birthDate: "1960-01-01",
     meta: {profile: ["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-    identifier: [{system: "https://atrius.in/smoke", value: $id}],
-    name: [{family: "Smoke", given: [$id]}]
+    identifier: [{
+      type: {coding: [{system: "http://terminology.hl7.org/CodeSystem/v2-0203", code: "MR", display: "Medical record number"}]},
+      system: "https://atrius.in/smoke", value: $id
+    }],
+    name: [{text: ($id + " Smoke"), family: "Smoke", given: [$id]}]
   }'
 }
 seed_patient() {

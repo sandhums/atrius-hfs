@@ -27,8 +27,11 @@ patient() {
   jq -n --arg id "$1" --arg birth "${2:-1960-01-01}" '{
     resourceType: "Patient", id: $id, gender: "unknown", birthDate: $birth,
     meta: {profile: ["https://atrius.in/fhir/StructureDefinition/atrius-in-patient"]},
-    identifier: [{system: "https://atrius.in/smoke", value: $id}],
-    name: [{family: "Smoke", given: [$id]}]
+    identifier: [{
+      type: {coding: [{system: "http://terminology.hl7.org/CodeSystem/v2-0203", code: "MR", display: "Medical record number"}]},
+      system: "https://atrius.in/smoke", value: $id
+    }],
+    name: [{text: ($id + " Smoke"), family: "Smoke", given: [$id]}]
   }'
 }
 seed_patient() {
@@ -76,7 +79,7 @@ vte_enc='{"resourceType":"Encounter","id":"vte-smoke-enc","status":"in-progress"
   "type":[{"coding":[{"system":"http://snomed.info/sct","code":"32485007","display":"Hospital admission"}]}],
   "subject":{"reference":"Patient/'"$pt"'"},
   "period":{"start":"'"$now"'"}}'
-enox="$(med_request 372562003 Enoxaparin active "$pt" | jq '.id = "vte-enox"')"
+enox="$(med_request 372562003 Enoxaparin active "$pt" | jq '.id = "vte-enox" | .encounter = {reference: "Encounter/vte-smoke-enc"}')"
 mk() {
   jq -n --argjson patient "$(patient "$pt" 1960-01-01)" --argjson encs "$(bundle "[$vte_enc]")" \
     --argjson meds "$(bundle "$1")" --argjson empty "$(bundle '[]')" '{

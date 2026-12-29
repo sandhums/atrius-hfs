@@ -381,7 +381,7 @@ vte_enc='{"resourceType":"Encounter","id":"vte-smoke-enc","status":"in-progress"
   "type":[{"coding":[{"system":"http://snomed.info/sct","code":"32485007","display":"Hospital admission"}]}],
   "subject":{"reference":"Patient/'$pt'"},
   "period":{"start":"'"$now"'"}}'
-enox="$(med_request 372562003 Enoxaparin active $pt | jq '.id = "vte-enox"')"
+enox="$(med_request 372562003 Enoxaparin active $pt | jq '.id = "vte-enox" | .encounter = {reference: "Encounter/vte-smoke-enc"}')"
 mk_vte() { # med-entries
   jq -n --argjson patient "$(patient $pt 1960-01-01)" --argjson encs "$(bundle "[$vte_enc]")" \
     --argjson meds "$(bundle "$1")" --argjson empty "$(bundle '[]')" '{
