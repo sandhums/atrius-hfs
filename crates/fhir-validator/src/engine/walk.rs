@@ -46,7 +46,7 @@ use crate::resolver::SchemaResolver;
 use crate::schema::FhirSchema;
 use indexmap::IndexMap;
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -112,9 +112,44 @@ pub(super) struct WalkCtx<'a> {
     pub(super) slice_undecided: Cell<bool>,
     /// This walk is a [`conforms_to`] side walk.
     side_walk: bool,
+    /// Pinned canonicals that resolved to another version. Side walks share
+    /// the walk's list, so each canonical is reported once.
+    version_notes: &'a RefCell<VersionNotes>,
+}
+
+/// See [`WalkCtx::version_notes`].
+#[derive(Default)]
+struct VersionNotes {
+    seen: HashSet<String>,
+    /// Warnings reported at the root once the walk ends.
+    pending: Vec<String>,
+}
+
+/// The version `reference` pins (`url|version`) and the one `schema` was
+/// loaded at, when they differ. A schema without a version is not compared.
+fn version_mismatch<'s>(reference: &'s str, schema: &'s FhirSchema) -> Option<(&'s str, &'s str)> {
+    let (_, requested) = reference.split_once('|')?;
+    let requested = requested.split_once('#').map_or(requested, |(v, _)| v);
+    let loaded = schema.version.as_deref()?;
+    (requested != loaded).then_some((requested, loaded))
 }
 
 impl WalkCtx<'_> {
+    /// Notes that `reference` resolved to `schema` of another version. The
+    /// schema is applied either way; the walk ends with one warning per
+    /// canonical.
+    pub(super) fn note_version(&self, reference: &str, schema: &FhirSchema) {
+        let Some((requested, loaded)) = version_mismatch(reference, schema) else {
+            return;
+        };
+        let mut notes = self.version_notes.borrow_mut();
+        if notes.seen.insert(reference.to_string()) {
+            notes
+                .pending
+                .push(errors::msg_version_not_loaded(reference, requested, loaded));
+        }
+    }
+
     pub(super) fn error(&mut self, kind: ErrorKind, message: String) {
         self.errors.push(ValidationError::new(
             kind,
@@ -145,6 +180,7 @@ pub(super) fn validate(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
+    let version_notes = RefCell::new(VersionNotes::default());
     let mut ctx = WalkCtx {
         resolver,
         root: resource,
@@ -163,6 +199,7 @@ pub(super) fn validate(
         }),
         slice_undecided: Cell::new(false),
         side_walk: false,
+        version_notes: &version_notes,
     };
 
     // Root schema-set: resourceType, then meta.profile claims, then
@@ -187,6 +224,10 @@ pub(super) fn validate(
     }
 
     validate_node(&mut ctx, &set, resource);
+
+    for message in std::mem::take(&mut version_notes.borrow_mut().pending) {
+        ctx.error_with_severity(ErrorKind::UnknownProfile, message, Severity::Warning);
+    }
 
     SyncOutcome {
         errors: ctx.errors,
@@ -224,6 +265,7 @@ pub(super) fn conforms_to(
         terminology: ctx.terminology.clone(),
         slice_undecided: Cell::new(false),
         side_walk: true,
+        version_notes: ctx.version_notes,
     };
     let mut set = SchemaSet::new();
     if let Some(resource_type) = resource_type {
@@ -302,7 +344,30 @@ fn add_profile(
     policy: UnknownProfilePolicy,
 ) {
     match ctx.resolver.resolve(profile) {
-        Some(schema) => add_schemas_to_set(ctx, set, schema, profile),
+        Some(schema) => {
+            // The pinned version is not loaded, so the instance is held to
+            // the one that is; the policy for unknown profiles says how
+            // loudly to report that.
+            if let Some((requested, loaded)) = version_mismatch(profile, &schema)
+                && ctx
+                    .version_notes
+                    .borrow_mut()
+                    .seen
+                    .insert(profile.to_string())
+            {
+                let message = errors::msg_version_not_loaded(profile, requested, loaded);
+                match policy {
+                    UnknownProfilePolicy::Warn => ctx.error_with_severity(
+                        ErrorKind::UnknownProfile,
+                        message,
+                        Severity::Warning,
+                    ),
+                    UnknownProfilePolicy::Error => ctx.error(ErrorKind::UnknownProfile, message),
+                    UnknownProfilePolicy::Ignore => {}
+                }
+            }
+            add_schemas_to_set(ctx, set, schema, profile)
+        }
         None => match policy {
             UnknownProfilePolicy::Warn => ctx.error_with_severity(
                 ErrorKind::UnknownProfile,
@@ -366,7 +431,10 @@ fn add_schemas_at_depth(
         && !set.contains_key(&base)
     {
         match ctx.resolver.resolve(&base) {
-            Some(base_schema) => add_schemas_at_depth(ctx, set, base_schema, &base, depth + 1),
+            Some(base_schema) => {
+                ctx.note_version(&base, &base_schema);
+                add_schemas_at_depth(ctx, set, base_schema, &base, depth + 1)
+            }
             None => ctx.error(ErrorKind::UnknownSchema, errors::msg_unknown_schema(&base)),
         }
     }

@@ -326,6 +326,7 @@ fn convert_unbounded(sd: &Value, options: &ConvertOptions) -> Result<Conversion,
 
     let get_str = |key: &str| sd.get(key).and_then(Value::as_str).map(str::to_string);
     let url = get_str("url").ok_or(ConvertError::Missing("url"))?;
+    let version = get_str("version");
     let name = get_str("name");
     let sd_type = get_str("type").ok_or(ConvertError::Missing("type"))?;
     let kind_raw = get_str("kind").ok_or(ConvertError::Missing("kind"))?;
@@ -353,7 +354,7 @@ fn convert_unbounded(sd: &Value, options: &ConvertOptions) -> Result<Conversion,
 
     // Primitive types produce a leaf schema with a value regex.
     if kind_raw == "primitive-type" {
-        let schema = primitives::convert_primitive(
+        let mut schema = primitives::convert_primitive(
             url,
             name,
             &sd_type,
@@ -361,6 +362,7 @@ fn convert_unbounded(sd: &Value, options: &ConvertOptions) -> Result<Conversion,
             &elements,
             &mut warnings,
         );
+        schema.version = version;
         return Ok(Conversion { schema, warnings });
     }
 
@@ -427,6 +429,7 @@ fn convert_unbounded(sd: &Value, options: &ConvertOptions) -> Result<Conversion,
 
     // Header fields.
     schema.url = Some(url);
+    schema.version = version;
     schema.name = name;
     schema.base = base;
     schema.kind = Some(kind);

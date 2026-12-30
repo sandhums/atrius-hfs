@@ -16,6 +16,7 @@
 
 use crate::effects::{CodedValue, Deferred, TerminologyError, TerminologyProvider, coded_value};
 use crate::engine::{ErrorKind, ValidationError};
+use crate::resolver::strip_canonical_version as strip_version;
 use async_trait::async_trait;
 use flate2::read::GzDecoder;
 use helios_fhir::FhirVersion;
@@ -246,11 +247,6 @@ impl SliceTerminology for CoreTerminology {
     fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool> {
         CoreTerminology::member(self, value_set, coded)
     }
-}
-
-/// Strips a `|version` suffix from a canonical URL (`…/administrative-gender|4.0.1`).
-fn strip_version(url: &str) -> &str {
-    url.split('|').next().unwrap_or(url)
 }
 
 fn coding_parts(coding: &Value) -> (Option<&str>, Option<&str>) {
