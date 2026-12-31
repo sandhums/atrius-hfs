@@ -3658,7 +3658,8 @@ pub async fn validate_code_handler<B: TerminologyBackend>(
     let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_validate_code(&state, params).await?,
+        super::on_request_state!(&state, &params, |st| process_validate_code(st, params)
+            .await)?,
         format,
     ))
 }
@@ -3675,7 +3676,8 @@ pub async fn get_validate_code_handler<B: TerminologyBackend>(
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_validate_code(&state, params).await?,
+        super::on_request_state!(&state, &params, |st| process_validate_code(st, params)
+            .await)?,
         format,
     ))
 }
@@ -5569,7 +5571,13 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 value_set_version: None,
                 system: Some(concept.system.clone()),
                 code: in_code.clone(),
-                version: None,
+                // A code system that comes with the request is asked in the
+                // version the value set draws the code from: the request may
+                // supply several.
+                version: concept
+                    .version
+                    .clone()
+                    .filter(|_| state.backend().supplied_with_request(&concept.system)),
                 display: in_display.clone(),
                 date: None,
                 include_abstract: None,
@@ -5586,9 +5594,14 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             // does not have: the code is in the value set all the same, and
             // there is no code system to check its display against.
             let code_system_known = !answered_from_stored
-                || CodeSystemOperations::code_system_exists(state.backend(), &ctx, &concept.system)
-                    .await
-                    .unwrap_or(false);
+                || (CodeSystemOperations::code_system_exists(
+                    state.backend(),
+                    &ctx,
+                    &concept.system,
+                )
+                .await
+                .unwrap_or(false)
+                    && !state.backend().supplied_with_request(&concept.system));
             let from_entry = || ValidateCodeResponse {
                 result: true,
                 display: concept.display.clone(),
@@ -5850,7 +5863,8 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     if let (true, Some(system)) = (answered_from_stored, resolved_system.as_deref()) {
         let known = CodeSystemOperations::code_system_exists(state.backend(), &ctx, system)
             .await
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && !state.backend().supplied_with_request(system);
         let supplied = (!known)
             .then(|| super::stored_expansion::supplied_code_system(&tx_resources, system, None))
             .flatten();
@@ -8457,7 +8471,8 @@ pub async fn vs_validate_code_handler<B: TerminologyBackend>(
     let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code(&state, params).await?,
+        super::on_request_state!(&state, &params, |st| process_vs_validate_code(st, params)
+            .await)?,
         format,
     ))
 }
@@ -8474,7 +8489,8 @@ pub async fn get_vs_validate_code_handler<B: TerminologyBackend>(
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code(&state, params).await?,
+        super::on_request_state!(&state, &params, |st| process_vs_validate_code(st, params)
+            .await)?,
         format,
     ))
 }
@@ -8533,7 +8549,9 @@ pub async fn vs_validate_by_id_post<B: TerminologyBackend>(
     let mut params = instance_validate_params(raw_params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code_selected(&state, params, Some(&instance)).await?,
+        super::on_request_state!(&state, &params, |st| {
+            process_vs_validate_code_selected(st, params, Some(&instance)).await
+        })?,
         format,
     ))
 }
@@ -8557,7 +8575,9 @@ pub async fn get_vs_validate_by_id<B: TerminologyBackend>(
     let mut params = instance_validate_params(params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code_selected(&state, params, Some(&instance)).await?,
+        super::on_request_state!(&state, &params, |st| {
+            process_vs_validate_code_selected(st, params, Some(&instance)).await
+        })?,
         format,
     ))
 }
