@@ -7,8 +7,9 @@
 # helios-fhir-validator embedded R4 core pack already supplies them
 # (SimpleQuantity, patient-nationality, …). See docs/validation-cutover.md.
 #
-# Default: fetches the published NPM package from atrius.in, expands into
-# manifests/atrius-ig-package/, and writes relative-path inventories.
+# Default: expands the local NPM package (AtriusIGDraft output/package.tgz or
+# manifests/atrius-ig-package.tgz) into manifests/atrius-ig-package/, and writes
+# relative-path inventories. Does not download from atrius.in.
 #
 # Usage:
 #   ./scripts/build-atrius-profile-manifest.sh
@@ -24,8 +25,7 @@
 set -euo pipefail
 
 ROOT="${ATRIUS_HFS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-IG="${ATRIUS_IG_DRAFT:-/Users/sandhu/AtriusIGDraft}"
-PUBLISHED_PACKAGE_URL="${ATRIUS_IG_PACKAGE_URL:-https://atrius.in/fhir/package.tgz}"
+IG="${ATRIUS_IG_REPO:-${ATRIUS_IG_DRAFT:-${ROOT}/../../AtriusIGDraft}}"
 MANIFEST_DIR="${ROOT}/manifests"
 DEFAULT_EXPANDED="${MANIFEST_DIR}/atrius-ig-package"
 CORE_OUT="${MANIFEST_DIR}/atrius-r4-profile-manifest-core.json"
@@ -34,23 +34,22 @@ FULL_OUT="${MANIFEST_DIR}/atrius-r4-profile-manifest.json"
 if [[ -n "${ATRIUS_IG_EXPANDED:-}" ]]; then
   IG_OUTPUT="${ATRIUS_IG_EXPANDED}"
   echo "IG source: ATRIUS_IG_EXPANDED=${IG_OUTPUT}" >&2
-elif [[ -n "${ATRIUS_IG_PACKAGE_TGZ:-}" || -n "${ATRIUS_IG_PACKAGE_URL:-}" ]]; then
+elif [[ -n "${ATRIUS_IG_PACKAGE_TGZ:-}" ]]; then
   export ATRIUS_IG_EXPANDED="${DEFAULT_EXPANDED}"
   IG_OUTPUT="$("${ROOT}/scripts/load-atrius-ig-package.sh")"
-  echo "IG source: package (${ATRIUS_IG_PACKAGE_TGZ:-${ATRIUS_IG_PACKAGE_URL}})" >&2
-elif [[ "${ATRIUS_IG_SOURCE:-}" == "local" ]]; then
+  echo "IG source: local package ${ATRIUS_IG_PACKAGE_TGZ}" >&2
+elif [[ "${ATRIUS_IG_SOURCE:-}" == "local" && -d "${IG}/output" ]]; then
   IG_OUTPUT="${IG}/output"
   echo "IG source: local draft ${IG_OUTPUT}" >&2
 else
-  export ATRIUS_IG_PACKAGE_URL="${PUBLISHED_PACKAGE_URL}"
   export ATRIUS_IG_EXPANDED="${DEFAULT_EXPANDED}"
-  echo "IG source: published package ${PUBLISHED_PACKAGE_URL}" >&2
   IG_OUTPUT="$("${ROOT}/scripts/load-atrius-ig-package.sh")"
+  echo "IG source: local package tarball" >&2
 fi
 
 if [[ ! -d "${IG_OUTPUT}" ]]; then
   echo "Atrius IG source not found: ${IG_OUTPUT}" >&2
-  echo "Use ATRIUS_IG_SOURCE=local after building AtriusIGDraft, or set ATRIUS_IG_PACKAGE_TGZ / ATRIUS_IG_PACKAGE_URL" >&2
+  echo "Use ATRIUS_IG_SOURCE=local after building AtriusIGDraft, or set ATRIUS_IG_PACKAGE_TGZ" >&2
   exit 1
 fi
 

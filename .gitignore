@@ -24,9 +24,9 @@ off
 /crates/hts/data/
 /deploy/kr/.env.kr
 
-# Expanded Atrius IG package (regenerate via ./scripts/setup-atrius-profile-registry.sh)
+# Expanded Atrius IG package (regenerate via ./scripts/setup-atrius-profile-registry.sh).
+# The tarball is tracked so GitHub-hosted Atrius CI can seed the package cache.
 /manifests/atrius-ig-package/
-/manifests/atrius-ig-package.tgz
 .cache/
 
 # Local service env (secrets) — keep only *.env.example in git

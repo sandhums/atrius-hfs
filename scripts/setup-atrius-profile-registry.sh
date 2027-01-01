@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Fetch the published Atrius IG package and seed HFS_FHIR_PACKAGE_CACHE.
+# Seed HFS_FHIR_PACKAGE_CACHE from a local Atrius IG package.
 #
-# Default source: https://atrius.in/fhir/package.tgz
+# Default source: $ATRIUS_IG_REPO/output/package.tgz, then
+# manifests/atrius-ig-package.tgz. Does not download from atrius.in.
 # Expands into manifests/atrius-ig-package/, optionally writes audit manifests,
 # then seeds {HFS_FHIR_PACKAGE_CACHE}/{name}/{version}/ (default: data/fhir-packages).
 #
@@ -30,13 +31,9 @@ if [[ "${SKIP_MANIFESTS:-0}" == "1" ]]; then
   echo "==> Expanding IG package (SKIP_MANIFESTS=1 — no audit JSON)"
   if [[ -n "${ATRIUS_IG_EXPANDED:-}" ]]; then
     echo "IG source: ATRIUS_IG_EXPANDED=${ATRIUS_IG_EXPANDED}"
-  elif [[ -n "${ATRIUS_IG_PACKAGE_TGZ:-}" || -n "${ATRIUS_IG_PACKAGE_URL:-}" || "${ATRIUS_IG_SOURCE:-}" != "local" ]]; then
+  else
     export ATRIUS_IG_EXPANDED="${PKG_DIR}"
     "${ROOT}/scripts/load-atrius-ig-package.sh" >/dev/null
-  else
-    # ATRIUS_IG_SOURCE=local — expect draft output; copy/symlink not handled here.
-    echo "ATRIUS_IG_SOURCE=local with SKIP_MANIFESTS requires ATRIUS_IG_EXPANDED=${PKG_DIR} (or leave SKIP_MANIFESTS unset)" >&2
-    exit 1
   fi
 else
   echo "==> Building audit manifests + expanding IG package"
@@ -45,7 +42,7 @@ fi
 
 if [[ ! -f "${PKG_JSON}" ]]; then
   echo "Expanded package missing package.json at ${PKG_JSON}" >&2
-  echo "Re-run without SKIP_MANIFESTS, or set ATRIUS_IG_PACKAGE_TGZ / ATRIUS_IG_PACKAGE_URL" >&2
+  echo "Re-run without SKIP_MANIFESTS, or set ATRIUS_IG_PACKAGE_TGZ to a local package.tgz" >&2
   exit 1
 fi
 

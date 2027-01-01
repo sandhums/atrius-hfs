@@ -80,6 +80,12 @@ jobs:
 
       # Feedback against a real hfs on SQLite: PUT-as-create, enforce-mode
       # profile validation, patient search, and bearer writes with auth on.
+      # hfs refuses to boot when HFS_FHIR_PACKAGES is set and the cache is
+      # empty. Seed from the local IG tarball in this checkout; do not
+      # download a published or staging package URL.
+      - name: seed Atrius IG package cache
+        run: python3 scripts/seed-atrius-ci-package-cache.py
+
       - name: cds-server feedback ring (real hfs)
         run: |
           cargo build -p helios-hfs

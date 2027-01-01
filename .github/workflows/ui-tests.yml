@@ -42,14 +42,12 @@ env:
 jobs:
   ui-tests:
     name: helios-ui browser suite
-    if: github.repository_owner == 'HeliosSoftware'
+    # Fork owner guard plus Helios's "not a pull request from a fork" rule.
+    # GitHub Actions rejects a job with two `if:` keys.
+    if: github.repository_owner == 'HeliosSoftware' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # Linux only: the pool also has Windows runners where dtolnay/rust-toolchain
     # fails (it runs through bash/WSL), and the Playwright image is Linux.
     runs-on: [self-hosted, Linux]
-    # Not for a pull request from a fork: the self-hosted agents keep their
-    # home directory, toolchain and checkout between jobs, and tag runs build
-    # the release on them. See the note on `test-rust` in ci.yml.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -160,12 +158,8 @@ jobs:
   # artifact-handed-off, like ui-tests-matrix.yml's backend matrix.
   ui-multiversion-build:
     name: Build HFS (multi-version + ui)
-    if: github.repository_owner == 'HeliosSoftware'
+    if: github.repository_owner == 'HeliosSoftware' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux]
-    # Not for a pull request from a fork: the self-hosted agents keep their
-    # home directory, toolchain and checkout between jobs, and tag runs build
-    # the release on them. See the note on `test-rust` in ci.yml.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -210,11 +204,9 @@ jobs:
 
   ui-multiversion-tests:
     name: search + Resources (${{ matrix.fhir_version }})
-    if: github.repository_owner == 'HeliosSoftware'
+    if: github.repository_owner == 'HeliosSoftware' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     needs: ui-multiversion-build
     runs-on: [self-hosted, Linux]
-    # Not for a pull request from a fork, as for the build it needs.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:

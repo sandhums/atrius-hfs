@@ -65,7 +65,7 @@ orchestrator; use the writer alone only when KR already has PlanDefinitions.
 
 | Script | Role |
 |--------|------|
-| `setup-atrius-profile-registry.sh` | **Recommended**: fetch published `package.tgz` → seed `data/fhir-packages/{name}/{version}/` (optional audit manifests) |
+| `setup-atrius-profile-registry.sh` | **Recommended**: expand the local IG `package.tgz` → seed `data/fhir-packages/{name}/{version}/` (optional audit manifests) |
 | `setup-ndhm-profile-registry.sh` | Seed `ndhm.in@6.5.0` from `~/.fhir/packages` for the ABDM export validator only — **not** clinical HFS |
 | `prove-validation-enforce.sh` | POST a non-conformant Patient; expect **422** (`HFS_VALIDATION_MODE=enforce`) |
 | `build-atrius-profile-manifest.sh` | Optional audit JSON under `manifests/` (HFS does not read these) |
